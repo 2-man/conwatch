@@ -71,3 +71,6 @@ Apache License 2.0 – zob. [LICENSE](LICENSE). ConWatch nie jest powiązany z G
 - **Przejrzystość pomiarów** (Settings → What ConWatch measures): stan ETW, rozmiar historii, data bazy krajów.
 - Moduły ładowane są tylko z `%LOCALAPPDATA%\ConWatch\modules` (lub katalogu z `CONWATCH_MODULES_DIR`).
 - Budowanie z eksperymentalnym backendem WFP: `cargo build --release --features wfp` (testowane w CI jako osobny wariant).
+- **Powiadomienia Windows** o alertach (ostrzeżenia i krytyczne), wyciszanie wybranych źródeł alertów, przycisk „Block this app” przy alercie o nowej aplikacji, alert o zmianie pliku znanej aplikacji.
+- **Zaznaczanie fragmentu wykresu** (przeciągnij myszą na wykresie): lista aplikacji, hostów i alertów z wybranego okresu.
+- Historia przepływów jest zapisywana per ścieżka pliku EXE (starsze bazy migrują się automatycznie).

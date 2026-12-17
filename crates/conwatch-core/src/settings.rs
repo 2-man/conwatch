@@ -26,6 +26,10 @@ pub struct Settings {
     pub budget_gb: u32,
     /// Day of the month (1..=28) on which the billing cycle starts (UTC).
     pub budget_day: u32,
+    /// Windows notifications for warning/critical alerts.
+    pub notify: bool,
+    /// Alert sources that are dropped (not stored, no notification).
+    pub muted_sources: Vec<String>,
     /// Firewall profiles: name -> executables to block (applied on request).
     pub profiles: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -43,6 +47,8 @@ impl Default for Settings {
             power_save: false,
             budget_gb: 0,
             budget_day: 1,
+            notify: true,
+            muted_sources: Vec::new(),
             profiles: Default::default(),
         }
     }
@@ -56,6 +62,10 @@ impl Settings {
         }
         self.retention_days = self.retention_days.clamp(1, 3650);
         self.spike_mb_s = self.spike_mb_s.clamp(1, 10_000);
+        self.muted_sources.retain(|s| !s.is_empty() && s.len() <= 80);
+        self.muted_sources.sort();
+        self.muted_sources.dedup();
+        self.muted_sources.truncate(100);
         self.budget_gb = self.budget_gb.min(1_000_000);
         self.budget_day = self.budget_day.clamp(1, 28);
         self.profiles.retain(|n, _| !n.trim().is_empty() && n.len() <= 40);

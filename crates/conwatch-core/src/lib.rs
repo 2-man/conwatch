@@ -11,6 +11,7 @@ pub mod icons;
 pub mod lan;
 pub mod module;
 pub mod monitor;
+pub mod notify;
 pub mod procnet;
 pub mod resolve;
 pub mod settings;

@@ -231,7 +231,13 @@ fn collector(state: Shared, store: Store) {
         {
             let st = store.lock().unwrap();
             events.retain(|e| match e {
-                Event::AppFirstSeen { process, exe, .. } => st.mark_known(exe.as_deref().unwrap_or(process)),
+                Event::AppFirstSeen { process, exe, .. } => {
+                    if let Some(x) = exe {
+                        // Remember the path right away: the process may be gone before the periodic save.
+                        let _ = st.set_exes(&[(process.clone(), x.clone())]);
+                    }
+                    st.mark_known(exe.as_deref().unwrap_or(process))
+                }
                 _ => true,
             });
         }
@@ -307,6 +313,50 @@ fn collector(state: Shared, store: Store) {
             }
         }
 
+        // A known application whose file changed on disk (update, or tampering) since it was last seen.
+        if tick % 60 == 30 {
+            let running: HashSet<String> = state.lock().unwrap().conns.iter().filter_map(|c| c.exe.clone()).collect();
+            let st = store.lock().unwrap();
+            for exe in running {
+                let Ok(m) = std::fs::metadata(&exe) else { continue };
+                let size = m.len() as i64;
+                let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                match st.exe_stamp(&exe) {
+                    Some(old) if old != (size, mtime) => {
+                        st.set_exe_stamp(&exe, size, mtime);
+                        all.push(Event::Alert(Alert {
+                            level: AlertLevel::Info,
+                            source: "app-update".into(),
+                            message: format!("Application file changed since last seen: {} ({exe})", process_stem(&exe)),
+                        }));
+                    }
+                    None => st.set_exe_stamp(&exe, size, mtime),
+                    _ => {}
+                }
+            }
+        }
+
+        // Muted sources are dropped; the rest may raise a Windows notification.
+        {
+            let (muted, notify_on) = {
+                let s = state.lock().unwrap();
+                (s.settings.muted_sources.clone(), s.settings.notify)
+            };
+            all.retain(|e| !matches!(e, Event::Alert(a) if muted.contains(&a.source)));
+            if notify_on {
+                let important: Vec<&Alert> = all.iter().filter_map(|e| if let Event::Alert(a) = e { Some(a) } else { None }).filter(|a| a.level != AlertLevel::Info).collect();
+                match important.len() {
+                    0 => {}
+                    1..=3 => {
+                        for a in important {
+                            conwatch_core::notify::toast(&format!("ConWatch — {}", a.source), &a.message);
+                        }
+                    }
+                    n => conwatch_core::notify::toast("ConWatch", &format!("{n} new alerts. Open the Alerts tab.")),
+                }
+            }
+        }
+
         // Per-flow bytes from ETW -> per-minute rows and per-app rates.
         let mut rates: HashMap<String, (u64, u64)> = HashMap::new();
         if session.is_some() {
@@ -316,7 +366,7 @@ fn collector(state: Shared, store: Store) {
             }
             let drained = counters.take();
             let minute = now_secs() / 60 * 60;
-            let mut rows: Vec<(String, String, u16, bool, u64, u64, bool)> = Vec::new();
+            let mut rows: Vec<(String, String, String, u16, bool, u64, u64, bool)> = Vec::new();
             for (k, (rx, tx)) in drained {
                 if k.remote.is_loopback() || k.remote.is_unspecified() {
                     continue;
@@ -336,11 +386,12 @@ fn collector(state: Shared, store: Store) {
                 let e = rates.entry(rate_key).or_insert((0, 0));
                 e.0 += rx;
                 e.1 += tx;
-                rows.push((app, k.remote.to_string(), k.port, k.udp, rx, tx, !is_public(&k.remote)));
+                let exe_path = exes.get(&k.pid).cloned().unwrap_or_default();
+                rows.push((app, exe_path, k.remote.to_string(), k.port, k.udp, rx, tx, !is_public(&k.remote)));
             }
             let flows: Vec<Flow> = rows
                 .iter()
-                .map(|(a, ip, p, u, rx, tx, lan)| Flow { minute, app: a, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
+                .map(|(a, x, ip, p, u, rx, tx, lan)| Flow { minute, app: a, exe: x, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
                 .collect();
             let _ = store.lock().unwrap().add_flows(&flows);
             for v in rates.values_mut() {
@@ -374,7 +425,12 @@ fn collector(state: Shared, store: Store) {
         }
         s.spark.retain(|_, h| h.iter().any(|v| *v > 0));
         s.app_rates = rates;
-        let pairs: Vec<(String, String)> = if tick % 20 == 5 { s.exe_by_app.iter().map(|(a, e)| (a.clone(), e.clone())).collect() } else { Vec::new() };
+        let pairs: Vec<(String, String)> = if tick % 20 == 5 {
+            let mut seen = HashSet::new();
+            s.conns.iter().filter_map(|c| c.exe.as_ref().map(|e| (c.process.clone(), e.clone()))).filter(|p| seen.insert(p.1.to_lowercase())).collect()
+        } else {
+            Vec::new()
+        };
 
         // Reuse the table `poll()` just read instead of scanning the system again.
         let mut c = mon.connections();
@@ -620,7 +676,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let bd = store.lock().unwrap().breakdown_since(since, 15, 200_000).unwrap_or_default();
             let (apps_raw, all_hosts, ports, lan, pairs) = (bd.apps, bd.hosts, bd.ports, bd.lan, bd.pairs);
             let s = state.lock().unwrap();
-            let apps: Vec<Value> = apps_raw.into_iter().map(|(a, r, x)| json!({"name": a, "rx": r, "tx": x})).collect();
+            let apps: Vec<Value> = apps_raw.into_iter().map(|(a, e, r, x)| json!({"name": a, "exe": e, "rx": r, "tx": x})).collect();
             let mut countries: HashMap<String, (u64, u64)> = HashMap::new();
             let mut country_apps: HashMap<String, HashMap<String, u64>> = HashMap::new();
             let mut unclassified = (0u64, 0u64);
@@ -769,6 +825,46 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 _ => json_resp(json!({"error": "missing exe/blocked"}), 400),
             }
         }
+        (Method::Post, "/api/notify/test") => match conwatch_core::notify::toast_blocking("ConWatch", "Notifications work.") {
+            Ok(()) => json_resp(json!({"ok": true}), 200),
+            Err(e) => json_resp(json!({"error": e}), 500),
+        },
+        (Method::Get, "/api/explain") => {
+            // What happened in a selected part of the chart: apps, hosts and alerts.
+            let from = q.get("from").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            let to = q.get("to").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            if to <= from || to - from > 31 * 86400 {
+                json_resp(json!({"error": "bad range"}), 400)
+            } else {
+                let (bd, tot, alerts) = {
+                    let st = store.lock().unwrap();
+                    let (r, t) = st.usage_between(from, to).unwrap_or((0, 0));
+                    (st.breakdown_between(from / 60 * 60, to, 8, 500).unwrap_or_default(), (r, t), st.alerts_between(from, to, 30).unwrap_or_default())
+                };
+                let s = state.lock().unwrap();
+                let hosts: Vec<Value> = bd
+                    .hosts
+                    .iter()
+                    .take(8)
+                    .map(|h| {
+                        let ip: Option<IpAddr> = h.ip.parse().ok();
+                        let name = ip.and_then(|ip| s.lookup_host(ip));
+                        let cc = ip.and_then(|ip| s.geo.as_ref().and_then(|g| g.country(ip)));
+                        json!({"name": name.unwrap_or_else(|| h.ip.clone()), "ip": h.ip, "rx": h.rx, "tx": h.tx, "app": h.top_app, "country": cc})
+                    })
+                    .collect();
+                json_resp(
+                    json!({
+                        "from": from, "to": to, "total": {"rx": tot.0, "tx": tot.1},
+                        "apps": bd.apps.iter().map(|(a, e, r, t)| json!({"name": a, "exe": e, "rx": r, "tx": t})).collect::<Vec<_>>(),
+                        "hosts": hosts,
+                        "alerts": alerts.iter().map(|r| json!({"ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message})).collect::<Vec<_>>(),
+                        "flows_available": s.procnet_error.is_none(),
+                    }),
+                    200,
+                )
+            }
+        }
         (Method::Get, "/api/budget") => {
             let (limit_gb, day) = {
                 let s = state.lock().unwrap();
@@ -805,9 +901,9 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 let v = if v.starts_with(['=', '+', '-', '@']) { format!("'{v}") } else { v.to_string() };
                 format!("\"{}\"", v.replace('"', "\"\""))
             };
-            let mut out = String::from("kind,name,rx_bytes,tx_bytes,top_app\r\n");
-            for (a, r, t) in &bd.apps {
-                out += &format!("app,{},{r},{t},\r\n", csv_cell(a));
+            let mut out = String::from("kind,name,rx_bytes,tx_bytes,top_app_or_path\r\n");
+            for (a, e, r, t) in &bd.apps {
+                out += &format!("app,{},{r},{t},{}\r\n", csv_cell(a), csv_cell(e));
             }
             for h in &bd.hosts {
                 out += &format!("host,{},{},{},{}\r\n", csv_cell(&h.ip), h.rx, h.tx, csv_cell(&h.top_app));
@@ -894,13 +990,24 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let since = if range >= 31 * 86400 { 0 } else { now_secs() - range };
             let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
             let rows = store.lock().unwrap().recent_alerts(500, important, since, &needle).unwrap_or_default();
+            // "<app> initiated its first network connection ..." -> executable, so the UI can offer "Block".
+            let exe_for: HashMap<i64, String> = {
+                let st = store.lock().unwrap();
+                rows.iter()
+                    .filter(|r| r.alert.source == "new-app-alert")
+                    .filter_map(|r| {
+                        let name = r.alert.message.split(" initiated its first network connection").next()?;
+                        st.exe_of(name).map(|e| (r.id, e))
+                    })
+                    .collect()
+            };
             let s = state.lock().unwrap();
             let items: Vec<Value> = rows
                 .into_iter()
                 .map(|r| {
                     // "... first network connection to <ip>" -> attach a host name when known.
                     let host = r.alert.message.rsplit_once(" to ").and_then(|(_, ip)| ip.parse::<IpAddr>().ok()).and_then(|ip| s.lookup_host(ip));
-                    json!({"id": r.id, "ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message, "read": r.read, "host": host})
+                    json!({"id": r.id, "ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message, "read": r.read, "host": host, "exe": exe_for.get(&r.id)})
                 })
                 .collect();
             json_resp(json!({"alerts": items, "now": now_secs()}), 200)

@@ -43,7 +43,8 @@ pub struct HostUsage {
 /// Everything the Breakdown view needs, computed from one pass over `flows`.
 #[derive(Debug, Default)]
 pub struct Breakdown {
-    pub apps: Vec<(String, u64, u64)>,
+    /// (name, exe path or '', rx, tx): the same name with different paths is listed separately.
+    pub apps: Vec<(String, String, u64, u64)>,
     pub hosts: Vec<HostUsage>,
     /// (port, udp, rx, tx), WAN only.
     pub ports: Vec<(u16, bool, u64, u64)>,
@@ -67,6 +68,8 @@ pub struct StorageStats {
 pub struct Flow<'a> {
     pub minute: i64,
     pub app: &'a str,
+    /// Executable path ('' if unknown): two different programs with the same name stay apart.
+    pub exe: &'a str,
     pub ip: &'a str,
     pub port: u16,
     pub udp: bool,
@@ -84,17 +87,59 @@ impl Storage {
         Self::init(Db::open_in_memory().map_err(|e| e.to_string())?)
     }
 
+    /// Upgrade databases created before flows/app_exes were keyed by executable path.
+    fn migrate_exe_identity(db: &Db) -> Result<(), String> {
+        let has_col = |table: &str, col: &str| -> bool {
+            db.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{col}'"), [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+        };
+        let e = |e: rusqlite::Error| e.to_string();
+        // app_exes: (app PRIMARY KEY, exe) -> (exe PRIMARY KEY, app)
+        if has_col("app_exes", "app") && db.query_row("SELECT pk FROM pragma_table_info('app_exes') WHERE name='app'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE app_exes RENAME TO app_exes_old;
+                 CREATE TABLE app_exes(exe TEXT PRIMARY KEY COLLATE NOCASE, app TEXT NOT NULL);
+                 INSERT OR REPLACE INTO app_exes SELECT exe, app FROM app_exes_old;
+                 DROP TABLE app_exes_old;
+                 COMMIT;",
+            )
+            .map_err(e)?;
+        }
+        // flows: add exe to the key; old rows get the exe last known for their process name.
+        if has_col("flows", "app") && !has_col("flows", "exe") {
+            db.execute_batch(
+                "BEGIN;
+                 DROP INDEX IF EXISTS flows_ip_minute;
+                 ALTER TABLE flows RENAME TO flows_old;
+                 CREATE TABLE flows(
+                     minute INTEGER NOT NULL, app TEXT NOT NULL, exe TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL, port INTEGER NOT NULL, udp INTEGER NOT NULL,
+                     rx INTEGER NOT NULL, tx INTEGER NOT NULL, lan INTEGER NOT NULL,
+                     PRIMARY KEY(minute, app, exe, ip, port, udp));
+                 INSERT INTO flows
+                     SELECT minute, app, COALESCE((SELECT exe FROM app_exes e WHERE lower(e.app) = lower(o.app) ORDER BY e.rowid DESC LIMIT 1), ''),
+                            ip, port, udp, SUM(rx), SUM(tx), MAX(lan)
+                     FROM flows_old o GROUP BY minute, app, 3, ip, port, udp;
+                 DROP TABLE flows_old;
+                 COMMIT;",
+            )
+            .map_err(e)?;
+        }
+        Ok(())
+    }
+
     fn init(db: Db) -> Result<Self, String> {
+        Self::migrate_exe_identity(&db)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS traffic(ts INTEGER NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS traffic_ts ON traffic(ts);
              CREATE TABLE IF NOT EXISTS traffic_min(minute INTEGER PRIMARY KEY, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS flows(
-                 minute INTEGER NOT NULL, app TEXT NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL, udp INTEGER NOT NULL,
+                 minute INTEGER NOT NULL, app TEXT NOT NULL, exe TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL, port INTEGER NOT NULL, udp INTEGER NOT NULL,
                  rx INTEGER NOT NULL, tx INTEGER NOT NULL, lan INTEGER NOT NULL,
-                 PRIMARY KEY(minute, app, ip, port, udp));
+                 PRIMARY KEY(minute, app, exe, ip, port, udp));
              CREATE INDEX IF NOT EXISTS flows_ip_minute ON flows(ip, minute);
-             CREATE TABLE IF NOT EXISTS app_exes(app TEXT PRIMARY KEY, exe TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS app_exes(exe TEXT PRIMARY KEY COLLATE NOCASE, app TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS exe_stamps(exe TEXT PRIMARY KEY COLLATE NOCASE, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS known_apps(app TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY, ip TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS device_names(mac TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -162,24 +207,34 @@ impl Storage {
 
     // ---- application executables --------------------------------------------
 
-    /// Remember which executable a process name belongs to (lower-cased name).
+    /// Remember (process name, executable path) pairs; the path is the identity.
     pub fn set_exes(&self, pairs: &[(String, String)]) -> Result<(), String> {
         if pairs.is_empty() {
             return Ok(());
         }
         self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
         for (app, exe) in pairs {
-            let _ = self.db.execute("INSERT OR REPLACE INTO app_exes VALUES(?,?)", params![app.to_lowercase(), exe]);
+            let _ = self.db.execute("INSERT OR REPLACE INTO app_exes(exe, app) VALUES(?,?)", params![exe, app.to_lowercase()]);
         }
         self.db.execute_batch("COMMIT").map_err(|e| e.to_string())
     }
 
+    /// Most recently seen executable for a process name.
     pub fn exe_of(&self, app: &str) -> Option<String> {
-        self.db.query_row("SELECT exe FROM app_exes WHERE app=?", [app.to_lowercase()], |r| r.get(0)).ok()
+        self.db.query_row("SELECT exe FROM app_exes WHERE app=? ORDER BY rowid DESC LIMIT 1", [app.to_lowercase()], |r| r.get(0)).ok()
     }
 
     pub fn exe_known(&self, exe: &str) -> bool {
         self.db.query_row("SELECT 1 FROM app_exes WHERE exe=? LIMIT 1", [exe], |r| r.get::<_, i64>(0)).is_ok()
+    }
+
+    /// Previously recorded (size, mtime) of an executable, if any.
+    pub fn exe_stamp(&self, exe: &str) -> Option<(i64, i64)> {
+        self.db.query_row("SELECT size, mtime FROM exe_stamps WHERE exe=?", [exe], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+    }
+
+    pub fn set_exe_stamp(&self, exe: &str, size: i64, mtime: i64) {
+        let _ = self.db.execute("INSERT OR REPLACE INTO exe_stamps VALUES(?,?,?)", params![exe, size, mtime]);
     }
 
     // ---- flows --------------------------------------------------------------
@@ -188,9 +243,9 @@ impl Storage {
     pub fn add_flow(&self, f: &Flow) -> Result<(), String> {
         self.db
             .execute(
-                "INSERT INTO flows VALUES(?,?,?,?,?,?,?,?)
-                 ON CONFLICT(minute, app, ip, port, udp) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx",
-                params![f.minute, f.app, f.ip, f.port as i64, f.udp as i64, f.rx as i64, f.tx as i64, f.lan as i64],
+                "INSERT INTO flows VALUES(?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(minute, app, exe, ip, port, udp) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx",
+                params![f.minute, f.app, f.exe, f.ip, f.port as i64, f.udp as i64, f.rx as i64, f.tx as i64, f.lan as i64],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -213,13 +268,18 @@ impl Storage {
     /// One scan of `flows` since `since` -> apps (top `app_limit`), hosts (top `host_limit`, WAN),
     /// ports and LAN totals. Ties are broken by name so results are deterministic.
     pub fn breakdown_since(&self, since: i64, app_limit: usize, host_limit: usize) -> Result<Breakdown, String> {
+        self.breakdown_between(since, i64::MAX, app_limit, host_limit)
+    }
+
+    /// Same as `breakdown_since` for the minutes in `[since, until]`.
+    pub fn breakdown_between(&self, since: i64, until: i64, app_limit: usize, host_limit: usize) -> Result<Breakdown, String> {
         use std::collections::HashMap;
         let mut st = self
             .db
-            .prepare("SELECT app, ip, port, udp, lan, SUM(rx), SUM(tx) FROM flows WHERE minute >= ? GROUP BY app, ip, port, udp, lan")
+            .prepare("SELECT app, ip, port, udp, lan, SUM(rx), SUM(tx), exe FROM flows WHERE minute >= ?1 AND minute <= ?2 GROUP BY app, exe, ip, port, udp, lan")
             .map_err(|e| e.to_string())?;
-        let mut rows = st.query([since]).map_err(|e| e.to_string())?;
-        let mut apps: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut rows = st.query(params![since, until]).map_err(|e| e.to_string())?;
+        let mut apps: HashMap<(String, String), (u64, u64)> = HashMap::new();
         let mut hosts: HashMap<String, (u64, u64, HashMap<String, u64>)> = HashMap::new();
         let mut ports: HashMap<(u16, bool), (u64, u64)> = HashMap::new();
         let mut lan = (0u64, 0u64);
@@ -236,7 +296,8 @@ impl Storage {
                 lan.1 += tx;
                 continue;
             }
-            let a = apps.entry(app.clone()).or_default();
+            let exe: String = r.get(7).map_err(|e| e.to_string())?;
+            let a = apps.entry((app.clone(), exe)).or_default();
             a.0 += rx;
             a.1 += tx;
             *pair_map.entry((ip.clone(), app.clone())).or_default() += rx + tx;
@@ -248,8 +309,8 @@ impl Storage {
             p.0 += rx;
             p.1 += tx;
         }
-        let mut apps: Vec<_> = apps.into_iter().map(|(a, (r, t))| (a, r, t)).collect();
-        apps.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+        let mut apps: Vec<_> = apps.into_iter().map(|((a, x), (r, t))| (a, x, r, t)).collect();
+        apps.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
         apps.truncate(app_limit);
         let mut hosts: Vec<HostUsage> = hosts
             .into_iter()
@@ -362,6 +423,18 @@ impl Storage {
             .map_err(|e| e.to_string())
     }
 
+    /// Total (rx, tx) bytes in `[from, to]`: exact per-second data while it exists (24 h), else per-minute.
+    pub fn usage_between(&self, from: i64, to: i64) -> Result<(u64, u64), String> {
+        let sql = if now_secs() - from < 86_000 {
+            "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic WHERE ts>=?1 AND ts<=?2"
+        } else {
+            "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic_min WHERE minute>=?1/60*60 AND minute<=?2"
+        };
+        self.db
+            .query_row(sql, params![from, to], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))
+            .map_err(|e| e.to_string())
+    }
+
     // ---- alerts -------------------------------------------------------------
 
     /// Newest alerts first. `needle` (case-insensitive substring of source or message) is applied
@@ -388,6 +461,26 @@ impl Storage {
                     alert: Alert { level, source: r.get(3)?, message: r.get(4)? },
                     read: r.get::<_, i64>(5)? != 0,
                 })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Alerts with `from <= ts <= to`, newest first.
+    pub fn alerts_between(&self, from: i64, to: i64, limit: usize) -> Result<Vec<AlertRow>, String> {
+        let mut st = self
+            .db
+            .prepare("SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=?1 AND ts<=?2 ORDER BY ts DESC, rowid DESC LIMIT ?3")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![from, to, limit as i64], |r| {
+                let lvl: String = r.get(2)?;
+                let level = match lvl.as_str() {
+                    "critical" => AlertLevel::Critical,
+                    "warning" => AlertLevel::Warning,
+                    _ => AlertLevel::Info,
+                };
+                Ok(AlertRow { id: r.get(0)?, ts: r.get(1)?, alert: Alert { level, source: r.get(3)?, message: r.get(4)? }, read: r.get::<_, i64>(5)? != 0 })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
@@ -479,7 +572,7 @@ mod tests {
     use super::*;
 
     fn flow(minute: i64, app: &'static str, ip: &'static str, port: u16, rx: u64, tx: u64, lan: bool) -> Flow<'static> {
-        Flow { minute, app, ip, port, udp: false, rx, tx, lan }
+        Flow { minute, app, exe: "", ip, port, udp: false, rx, tx, lan }
     }
 
     #[test]
@@ -505,11 +598,46 @@ mod tests {
         s.add_flow(&flow(120, "a.exe", "2.2.2.2", 80, 50, 50, false)).unwrap();
         s.add_flow(&flow(60, "c.exe", "192.168.1.5", 445, 999, 999, true)).unwrap();
         let b = s.breakdown_since(0, 15, 3000).unwrap();
-        assert_eq!(b.apps, s.app_usage_since(0, 15).unwrap());
+        assert_eq!(b.apps.iter().map(|a| (a.0.clone(), a.2, a.3)).collect::<Vec<_>>(), s.app_usage_since(0, 15).unwrap());
         assert_eq!(b.hosts, s.host_usage_since(0, 3000).unwrap());
         assert_eq!(b.ports, s.port_usage_since(0).unwrap());
         assert_eq!(b.lan, (999, 999));
         assert_eq!(b.hosts[0].top_app, "b.exe");
+    }
+
+    #[test]
+    fn same_name_different_paths_stay_apart() {
+        let s = Storage::open_memory().unwrap();
+        let mk = |exe: &'static str, rx| Flow { minute: 60, app: "app.exe", exe, ip: "1.1.1.1", port: 443, udp: false, rx, tx: 0, lan: false };
+        s.add_flow(&mk("C:\\a\\app.exe", 100)).unwrap();
+        s.add_flow(&mk("C:\\b\\app.exe", 300)).unwrap();
+        s.add_flow(&mk("C:\\a\\app.exe", 50)).unwrap();
+        let b = s.breakdown_since(0, 15, 100).unwrap();
+        assert_eq!(b.apps.len(), 2);
+        assert_eq!((b.apps[0].1.as_str(), b.apps[0].2), ("C:\\b\\app.exe", 300));
+        assert_eq!((b.apps[1].1.as_str(), b.apps[1].2), ("C:\\a\\app.exe", 150));
+        // A time window excludes other minutes.
+        assert!(s.breakdown_between(120, 180, 15, 100).unwrap().apps.is_empty());
+    }
+
+    #[test]
+    fn old_schema_is_migrated_with_exe_paths() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE app_exes(app TEXT PRIMARY KEY, exe TEXT NOT NULL);
+             INSERT INTO app_exes VALUES('chrome.exe','C:\\c\\chrome.exe');
+             CREATE TABLE flows(minute INTEGER NOT NULL, app TEXT NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL, udp INTEGER NOT NULL,
+                 rx INTEGER NOT NULL, tx INTEGER NOT NULL, lan INTEGER NOT NULL, PRIMARY KEY(minute, app, ip, port, udp));
+             INSERT INTO flows VALUES(60,'chrome.exe','1.1.1.1',443,0,10,5,0);
+             INSERT INTO flows VALUES(60,'other.exe','1.1.1.1',443,0,7,1,0);",
+        )
+        .unwrap();
+        let s = Storage::init(db).unwrap();
+        let b = s.breakdown_since(0, 15, 100).unwrap();
+        assert_eq!(b.apps[0], ("chrome.exe".to_string(), "C:\\c\\chrome.exe".to_string(), 10, 5));
+        assert_eq!(b.apps[1].1, ""); // unknown executable stays unknown
+        assert_eq!(s.exe_of("chrome.exe").as_deref(), Some("C:\\c\\chrome.exe"));
+        assert!(s.exe_known("c:\\C\\CHROME.exe"));
     }
 
     #[test]
