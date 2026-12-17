@@ -441,7 +441,7 @@ pub enum FlushResult {
     NoCollector,
 }
 
-/// Ask the collector to write everything it still holds in memory and wait (at most 5 s) for the database
+/// Ask the collector to write everything it still holds in memory and wait (at most 6 s) for the database
 /// to have it. Call before the process exits (e.g. from the tray's Quit).
 pub fn shutdown_flush() -> FlushResult {
     if !COLLECTOR_ACTIVE.load(Ordering::SeqCst) {
@@ -470,6 +470,38 @@ struct Batch {
     prune_days: Option<i64>,
     /// Signalled once this batch has been processed (used by the shutdown flush).
     done: Option<std::sync::mpsc::Sender<bool>>,
+}
+
+fn note_lost_batch(b: &Batch) {
+    DB_LOST_BATCHES.fetch_add(1, Ordering::Relaxed);
+    let samples = b.events.iter().filter(|(_, e)| matches!(e, Event::TrafficSample { .. })).count();
+    DB_LOST_SAMPLES.fetch_add(samples as u64, Ordering::Relaxed);
+    let buckets: usize = b.ifaces.iter().map(|(_, v)| v.len()).sum();
+    DB_LOST_IFACE_BUCKETS.fetch_add(buckets as u64, Ordering::Relaxed);
+    if !b.kv.is_empty() {
+        BUDGET_RESET.store(true, Ordering::Relaxed);
+    }
+}
+
+// 09246d7 stored the exact key. Older releases only knew the cycle, so associate
+// that format once with the budget active at the first check after the upgrade.
+fn legacy_budget_entry(raw: &str, start: i64, current_key: &str) -> Option<(String, u8)> {
+    let (key, level) = if let Some((key, level)) = raw.rsplit_once('#') {
+        let mut fields = key.splitn(3, '|');
+        if fields.next()?.parse::<i64>().ok()? != start || fields.next()?.parse::<u32>().ok()? == 0 {
+            return None;
+        }
+        fields.next()?;
+        (key, level)
+    } else {
+        let (cycle, level) = raw.split_once(':')?;
+        if cycle.parse::<i64>().ok()? != start {
+            return None;
+        }
+        (current_key, level)
+    };
+    let n = level.parse::<u8>().ok()?;
+    (n <= 2).then(|| (key.to_owned(), n))
 }
 
 fn collector(state: Shared, store: Store) {
@@ -527,16 +559,7 @@ fn collector(state: Shared, store: Store) {
                         Err(e) => {
                             note_write_error(&e);
                             if attempt == 3 {
-                                DB_LOST_BATCHES.fetch_add(1, Ordering::Relaxed);
-                                let samples = b.events.iter().filter(|(_, e)| matches!(e, Event::TrafficSample { .. })).count();
-                                DB_LOST_SAMPLES.fetch_add(samples as u64, Ordering::Relaxed);
-                                // Per-interface detail is a separate loss: the global samples may be fine while these are gone.
-                                let buckets: usize = b.ifaces.iter().map(|(_, v)| v.len()).sum();
-                                DB_LOST_IFACE_BUCKETS.fetch_add(buckets as u64, Ordering::Relaxed);
-                                if !b.kv.is_empty() {
-                                    // The alert level was not saved: reload it from the database.
-                                    BUDGET_RESET.store(true, Ordering::Relaxed);
-                                }
+                                note_lost_batch(&b);
                             } else {
                                 thread::sleep(Duration::from_millis(800));
                             }
@@ -580,13 +603,7 @@ fn collector(state: Shared, store: Store) {
             .unwrap_or_default()
     };
     let mut budget_levels = load_levels(&store);
-    // Databases written before per-set levels hold a single "cycle_start:level"; adopt it once so the update
-    // does not repeat a warning that was already raised in the running cycle.
-    let legacy_level: Option<(i64, u8)> = if budget_levels.is_empty() {
-        store.lock().unwrap().kv_get("budget_state").and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-    } else {
-        None
-    };
+    let legacy = if budget_levels.is_empty() { store.lock().unwrap().kv_get("budget_state") } else { None };
     let mut budget_kv: Vec<(String, String)> = Vec::new();
     loop {
         thread::sleep(Duration::from_secs(1));
@@ -733,9 +750,11 @@ fn collector(state: Shared, store: Store) {
                 let limit = limit_gb as u64 * 1_000_000_000;
                 let level: u8 = if used >= limit { 2 } else if used * 10 >= limit * 8 { 1 } else { 0 };
                 let key = format!("{start}|{limit_gb}|{iface}");
-                if let Some((ls, ll)) = legacy_level {
-                    if ls == start && !budget_levels.keys().any(|k| k.starts_with(&format!("{start}|"))) {
-                        budget_levels.insert(key.clone(), ll);
+                let mut imported = false;
+                if budget_levels.is_empty() {
+                    if let Some((k, n)) = legacy.as_deref().and_then(|v| legacy_budget_entry(v, start, &key)) {
+                        budget_levels.insert(k, n);
+                        imported = true;
                     }
                 }
                 let prev = budget_levels.get(&key).copied().unwrap_or(0);
@@ -747,8 +766,9 @@ fn collector(state: Shared, store: Store) {
                     };
                     all.push(Event::Alert(Alert { level: lvl, source: "data-budget".into(), message: msg, exe: None }));
                 }
-                if level > prev {
-                    budget_levels.insert(key, level);
+                // Persist an import even when the previous warning already covers this level.
+                if level > prev || imported {
+                    budget_levels.insert(key, level.max(prev));
                     // Only the current cycle's levels are kept; they are saved in the same transaction as the alert.
                     budget_levels.retain(|k, _| k.starts_with(&format!("{start}|")));
                     let text: Vec<String> = budget_levels.iter().map(|(k, n)| format!("{k}#{n}")).collect();
@@ -834,7 +854,10 @@ fn collector(state: Shared, store: Store) {
             if final_flush {
                 // Blocking send: at shutdown we wait for the queue instead of dropping.
                 let outcome = match writer.send(batch) {
-                    Err(_) => 2,
+                    Err(e) => {
+                        note_lost_batch(&e.0);
+                        2
+                    }
                     Ok(()) => match done_rx.recv_timeout(Duration::from_secs(5)) {
                         Ok(true) => 1,
                         Ok(false) => 2,
@@ -845,10 +868,10 @@ fn collector(state: Shared, store: Store) {
             } else if let Err(e) = writer.try_send(batch) {
                 // Queue full (disk stalled) or writer gone: the tick is lost, and we say so.
                 DB_DROPPED.fetch_add(1, Ordering::Relaxed);
-                DB_LOST_BATCHES.fetch_add(1, Ordering::Relaxed);
-                DB_LOST_SAMPLES.fetch_add(1, Ordering::Relaxed);
+                use std::sync::mpsc::TrySendError::{Disconnected, Full};
+                let (Full(batch) | Disconnected(batch)) = &e;
+                note_lost_batch(batch);
                 note_write_error(&format!("write queue unavailable: {e}"));
-                BUDGET_RESET.store(true, Ordering::Relaxed);
             }
         }
         if final_flush {
@@ -1697,6 +1720,22 @@ fn elevate() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_budget_preserves_the_original_limit_and_interface() {
+        let current = "123|7|B";
+        assert_eq!(legacy_budget_entry("123|1|A#1", 123, current), Some(("123|1|A".into(), 1)));
+        assert_eq!(legacy_budget_entry("123|7|A#2#1", 123, current), Some(("123|7|A#2".into(), 1)));
+        assert_eq!(legacy_budget_entry("123|7|#2", 123, current), Some(("123|7|".into(), 2)));
+        assert_eq!(legacy_budget_entry("122|7|B#1", 123, current), None);
+        assert_eq!(legacy_budget_entry("123|7|B#3", 123, current), None);
+    }
+
+    #[test]
+    fn legacy_budget_cycle_only_applies_to_the_current_cycle() {
+        assert_eq!(legacy_budget_entry("123:1", 123, "123|1|A"), Some(("123|1|A".into(), 1)));
+        assert_eq!(legacy_budget_entry("122:1", 123, "123|1|A"), None);
+    }
 
     #[test]
     fn flush_without_a_collector_returns_at_once() {

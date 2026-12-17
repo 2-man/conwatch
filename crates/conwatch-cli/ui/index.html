@@ -490,8 +490,20 @@ async function pollAlerts(more){const key=`filter=${$('#alFilter').value}&range=
  /* "Load more" asks for the next page; a normal refresh re-reads everything already shown (so read marks, new alerts and paging stay consistent) */
  const off=more&&same?loaded:0,limit=more?200:Math.min(2000,Math.max(200,loaded));
  const d=await get(`/api/alerts?${key}&offset=${off}&limit=${limit}`);if(seq!==S.alSeq)return;
- if(off){d.alerts=S.al.alerts.concat(d.alerts)}
- else if(!more&&same&&loaded>limit){d.alerts=d.alerts.concat(S.al.alerts.slice(limit));d.has_more=S.al.has_more} /* more than one refresh page is loaded: keep the older rows instead of dropping them */
+ if(off){
+  const seen=new Set(S.al.alerts.map(a=>a.id));
+  d.alerts=S.al.alerts.concat(d.alerts.filter(a=>!seen.has(a.id)))
+ }else if(!more&&same&&loaded>limit){
+  /* Refresh the entire visible range in bounded pages. New rows can shift the boundary. */
+  const seen=new Set(d.alerts.map(a=>a.id));let offset=d.alerts.length;
+  while(d.has_more&&offset<loaded){
+   const next=await get('/api/alerts?'+key+'&offset='+offset+'&limit='+Math.min(2000,loaded-offset));
+   if(seq!==S.alSeq)return;
+   if(!next.alerts.length){d.has_more=false;break}
+   for(const a of next.alerts)if(!seen.has(a.id)){seen.add(a.id);d.alerts.push(a)}
+   offset+=next.alerts.length;d.has_more=next.has_more
+  }
+ }
  S.al=d;S.alKey=key;renderAlerts()}
 ['alFilter','alRange'].forEach(i=>$('#'+i).onchange=pollAlerts);$('#alSearch').oninput=()=>{clearTimeout(S.st);S.st=setTimeout(pollAlerts,250)};
 document.addEventListener('click',async e=>{const al=e.target.closest('[data-allowexe]');if(al){e.preventDefault();const exe=al.dataset.allowexe;if(!await confirmBox('Allow network access for:\n'+exe+'\nThe ConWatch block rules for this file are removed.'))return;const r=await post('/api/firewall',{exe,dir:'both',blocked:false});toast(r.error?r.error:'Allowed');return}
