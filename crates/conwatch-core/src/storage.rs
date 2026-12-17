@@ -49,6 +49,18 @@ pub struct Breakdown {
     pub ports: Vec<(u16, bool, u64, u64)>,
     /// Local-network (rx, tx).
     pub lan: (u64, u64),
+    /// (ip, app, bytes) for every WAN pair, so callers can attribute hosts to several apps.
+    pub pairs: Vec<(String, String, u64)>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct StorageStats {
+    pub db_bytes: u64,
+    pub traffic_rows: u64,
+    pub minute_rows: u64,
+    pub flow_rows: u64,
+    pub alert_rows: u64,
+    pub oldest_ts: i64,
 }
 
 /// Row of the per-minute flow table (what ETW attributes to a process/remote/port).
@@ -85,6 +97,7 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS app_exes(app TEXT PRIMARY KEY, exe TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS known_apps(app TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY, ip TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS device_names(mac TEXT PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS alerts(ts INTEGER NOT NULL, level TEXT NOT NULL, source TEXT NOT NULL, message TEXT NOT NULL);",
         )
         .map_err(|e| e.to_string())?;
@@ -210,6 +223,7 @@ impl Storage {
         let mut hosts: HashMap<String, (u64, u64, HashMap<String, u64>)> = HashMap::new();
         let mut ports: HashMap<(u16, bool), (u64, u64)> = HashMap::new();
         let mut lan = (0u64, 0u64);
+        let mut pair_map: HashMap<(String, String), u64> = HashMap::new();
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let (app, ip): (String, String) = (r.get(0).map_err(|e| e.to_string())?, r.get(1).map_err(|e| e.to_string())?);
             let port = r.get::<_, i64>(2).map_err(|e| e.to_string())? as u16;
@@ -225,6 +239,7 @@ impl Storage {
             let a = apps.entry(app.clone()).or_default();
             a.0 += rx;
             a.1 += tx;
+            *pair_map.entry((ip.clone(), app.clone())).or_default() += rx + tx;
             let h = hosts.entry(ip).or_default();
             h.0 += rx;
             h.1 += tx;
@@ -248,7 +263,8 @@ impl Storage {
         let mut ports: Vec<_> = ports.into_iter().map(|((p, u), (r, t))| (p, u, r, t)).collect();
         ports.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
         ports.truncate(200);
-        Ok(Breakdown { apps, hosts, ports, lan })
+        let pairs = pair_map.into_iter().map(|((i, a), b)| (i, a, b)).collect();
+        Ok(Breakdown { apps, hosts, ports, lan, pairs })
     }
 
     /// Top applications by total bytes since `since`: (app, rx, tx).
@@ -407,6 +423,39 @@ impl Storage {
             .query_map([], |r| Ok(DeviceRow { mac: r.get(0)?, ip: r.get(1)?, first_seen: r.get(2)?, last_seen: r.get(3)? }))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Custom device names (mac -> name). An empty name removes the entry.
+    pub fn set_device_name(&self, mac: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            self.db.execute("DELETE FROM device_names WHERE mac=?", [mac]).map(|_| ()).map_err(|e| e.to_string())
+        } else {
+            self.db
+                .execute("INSERT OR REPLACE INTO device_names VALUES(?,?)", params![mac, name.chars().take(60).collect::<String>()])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn device_names(&self) -> std::collections::HashMap<String, String> {
+        let Ok(mut st) = self.db.prepare("SELECT mac, name FROM device_names") else { return Default::default() };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Size and extent of stored history, for the transparency panel.
+    pub fn stats(&self) -> StorageStats {
+        let one = |sql: &str| self.db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        StorageStats {
+            db_bytes: (one("PRAGMA page_count") * one("PRAGMA page_size")).max(0) as u64,
+            traffic_rows: one("SELECT COUNT(*) FROM traffic").max(0) as u64,
+            minute_rows: one("SELECT COUNT(*) FROM traffic_min").max(0) as u64,
+            flow_rows: one("SELECT COUNT(*) FROM flows").max(0) as u64,
+            alert_rows: one("SELECT COUNT(*) FROM alerts").max(0) as u64,
+            oldest_ts: one("SELECT COALESCE(MIN(minute),0) FROM traffic_min"),
+        }
     }
 
     // ---- retention ----------------------------------------------------------

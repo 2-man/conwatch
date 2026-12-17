@@ -18,11 +18,33 @@ pub struct Settings {
     pub auto_block_new_apps: bool,
     /// Actively scan the local network every few minutes (ping sweep).
     pub auto_scan: bool,
+    /// Resolve host names (reverse DNS). Off = show IP addresses only, no DNS traffic.
+    pub reverse_dns: bool,
+    /// Power-saving mode: the dashboard animates and refreshes less often.
+    pub power_save: bool,
+    /// Monthly data budget in GB (0 = off). Alerts at 80% and 100%.
+    pub budget_gb: u32,
+    /// Day of the month (1..=28) on which the billing cycle starts (UTC).
+    pub budget_day: u32,
+    /// Firewall profiles: name -> executables to block (applied on request).
+    pub profiles: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: "auto".into(), retention_days: 90, spike_mb_s: 50, alert_new_apps: true, auto_block_new_apps: false, auto_scan: false }
+        Self {
+            theme: "auto".into(),
+            retention_days: 90,
+            spike_mb_s: 50,
+            alert_new_apps: true,
+            auto_block_new_apps: false,
+            auto_scan: false,
+            reverse_dns: true,
+            power_save: false,
+            budget_gb: 0,
+            budget_day: 1,
+            profiles: Default::default(),
+        }
     }
 }
 
@@ -34,6 +56,16 @@ impl Settings {
         }
         self.retention_days = self.retention_days.clamp(1, 3650);
         self.spike_mb_s = self.spike_mb_s.clamp(1, 10_000);
+        self.budget_gb = self.budget_gb.min(1_000_000);
+        self.budget_day = self.budget_day.clamp(1, 28);
+        self.profiles.retain(|n, _| !n.trim().is_empty() && n.len() <= 40);
+        while self.profiles.len() > 20 {
+            let k = self.profiles.keys().next_back().cloned().unwrap();
+            self.profiles.remove(&k);
+        }
+        for v in self.profiles.values_mut() {
+            v.truncate(500);
+        }
         self
     }
 
@@ -59,7 +91,8 @@ mod tests {
     use super::*;
     #[test]
     fn sanitizes() {
-        let s = Settings { theme: "neon".into(), retention_days: 0, spike_mb_s: 999_999, alert_new_apps: true, auto_block_new_apps: false, auto_scan: false }.sanitized();
+        let s = Settings { theme: "neon".into(), retention_days: 0, spike_mb_s: 999_999, budget_day: 99, ..Settings::default() }.sanitized();
+        assert_eq!(s.budget_day, 28);
         assert_eq!((s.theme.as_str(), s.retention_days, s.spike_mb_s), ("auto", 1, 10_000));
         let p: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(p.retention_days, 90);

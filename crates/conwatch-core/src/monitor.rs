@@ -34,6 +34,11 @@ impl ConnectionMonitor {
         self.sys.process(Pid::from_u32(pid)).map(|p| p.name().to_string_lossy().into_owned())
     }
 
+    /// Executable path for a PID from the last snapshot's process table.
+    pub fn exe_of(&self, pid: u32) -> Option<String> {
+        self.sys.process(Pid::from_u32(pid)).and_then(|p| p.exe()).map(|e| e.to_string_lossy().into_owned())
+    }
+
     /// Current established TCP connections (and bound UDP sockets).
     pub fn snapshot(&mut self) -> Result<Vec<Connection>, String> {
         self.sys.refresh_processes(ProcessesToUpdate::All, true);

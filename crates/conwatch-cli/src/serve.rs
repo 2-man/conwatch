@@ -71,6 +71,17 @@ struct State {
     icons: HashMap<String, Option<Arc<Vec<u8>>>>,
 }
 
+impl State {
+    /// Host name for an address, unless reverse DNS is switched off.
+    fn lookup_host(&self, ip: IpAddr) -> Option<String> {
+        if self.settings.reverse_dns {
+            self.resolver.lookup(ip)
+        } else {
+            None
+        }
+    }
+}
+
 type Shared = Arc<Mutex<State>>;
 type Store = Arc<Mutex<Storage>>;
 
@@ -194,6 +205,7 @@ fn collector(state: Shared, store: Store) {
         }
     };
     let mut names: HashMap<u32, String> = HashMap::new();
+    let mut exes: HashMap<u32, String> = HashMap::new();
     let mut mon = ConnectionMonitor::new();
     // Everything already talking to the network at startup counts as known.
     if let Ok(snap) = mon.snapshot() {
@@ -208,6 +220,7 @@ fn collector(state: Shared, store: Store) {
     let mut lan_primed = store.lock().unwrap().devices().map(|d| !d.is_empty()).unwrap_or(false);
     let mut tick = 0u64;
     let mut last_iter = std::time::Instant::now();
+    let mut budget_state: (i64, u8) = (0, 0);
     loop {
         thread::sleep(Duration::from_secs(1));
         // Real elapsed time (monotonic) so rates are bytes per second even when an iteration runs long.
@@ -270,9 +283,37 @@ fn collector(state: Shared, store: Store) {
             all.extend(extra);
         }
 
+        // Data budget: warn once at 80% and once at 100% per billing cycle.
+        if tick % 60 == 7 {
+            let (limit_gb, day) = {
+                let s = state.lock().unwrap();
+                (s.settings.budget_gb, s.settings.budget_day)
+            };
+            if limit_gb > 0 {
+                let start = conwatch_core::budget::cycle_start(now_secs(), day);
+                let used = store.lock().unwrap().usage_since(start).map(|(r, t)| r + t).unwrap_or(0);
+                let limit = limit_gb as u64 * 1_000_000_000;
+                let level: u8 = if used >= limit { 2 } else if used * 10 >= limit * 8 { 1 } else { 0 };
+                let prev = if budget_state.0 == start { budget_state.1 } else { 0 };
+                if level > prev {
+                    let (lvl, msg) = if level == 2 {
+                        (AlertLevel::Critical, format!("Data budget reached: {:.1} GB of {} GB used this cycle", used as f64 / 1e9, limit_gb))
+                    } else {
+                        (AlertLevel::Warning, format!("80% of the data budget used: {:.1} GB of {} GB this cycle", used as f64 / 1e9, limit_gb))
+                    };
+                    all.push(Event::Alert(Alert { level: lvl, source: "data-budget".into(), message: msg }));
+                }
+                budget_state = (start, level.max(prev));
+            }
+        }
+
         // Per-flow bytes from ETW -> per-minute rows and per-app rates.
         let mut rates: HashMap<String, (u64, u64)> = HashMap::new();
         if session.is_some() {
+            if names.len() > 5000 {
+                names.clear();
+                exes.clear();
+            }
             let drained = counters.take();
             let minute = now_secs() / 60 * 60;
             let mut rows: Vec<(String, String, u16, bool, u64, u64, bool)> = Vec::new();
@@ -287,7 +328,12 @@ fn collector(state: Shared, store: Store) {
                     }
                     None => names.get(&k.pid).cloned().unwrap_or_else(|| format!("pid {}", k.pid)),
                 };
-                let e = rates.entry(app.clone()).or_insert((0, 0));
+                // Live rates are keyed by executable path so two different "app.exe" stay apart.
+                if let Some(x) = mon.exe_of(k.pid) {
+                    exes.insert(k.pid, x);
+                }
+                let rate_key = exes.get(&k.pid).map(|x| x.to_lowercase()).unwrap_or_else(|| app.to_lowercase());
+                let e = rates.entry(rate_key).or_insert((0, 0));
                 e.0 += rx;
                 e.1 += tx;
                 rows.push((app, k.remote.to_string(), k.port, k.udp, rx, tx, !is_public(&k.remote)));
@@ -571,24 +617,36 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
         (Method::Get, "/api/breakdown") => {
             let since = (now_secs() - range) / 60 * 60;
             // Database reads first (store lock only), then the in-memory work (state lock only).
-            let bd = store.lock().unwrap().breakdown_since(since, 15, 3000).unwrap_or_default();
-            let (apps_raw, all_hosts, ports, lan) = (bd.apps, bd.hosts, bd.ports, bd.lan);
+            let bd = store.lock().unwrap().breakdown_since(since, 15, 200_000).unwrap_or_default();
+            let (apps_raw, all_hosts, ports, lan, pairs) = (bd.apps, bd.hosts, bd.ports, bd.lan, bd.pairs);
             let s = state.lock().unwrap();
             let apps: Vec<Value> = apps_raw.into_iter().map(|(a, r, x)| json!({"name": a, "rx": r, "tx": x})).collect();
             let mut countries: HashMap<String, (u64, u64)> = HashMap::new();
             let mut country_apps: HashMap<String, HashMap<String, u64>> = HashMap::new();
+            let mut unclassified = (0u64, 0u64);
+            // Every (host, app) pair counts towards its own country, not just the host's top app.
+            for (ip, app, bytes) in &pairs {
+                if let Some(cc) = ip.parse::<IpAddr>().ok().and_then(|ip| s.geo.as_ref().and_then(|g| g.country(ip))) {
+                    *country_apps.entry(cc).or_default().entry(app.clone()).or_insert(0) += bytes;
+                }
+            }
             let mut hosts = Vec::new();
             for h in &all_hosts {
                 let ip: Option<IpAddr> = h.ip.parse().ok();
                 let cc = ip.and_then(|ip| s.geo.as_ref().and_then(|g| g.country(ip)));
-                if let Some(cc) = &cc {
-                    let e = countries.entry(cc.clone()).or_insert((0, 0));
-                    e.0 += h.rx;
-                    e.1 += h.tx;
-                    *country_apps.entry(cc.clone()).or_default().entry(h.top_app.clone()).or_insert(0) += h.rx + h.tx;
+                match &cc {
+                    Some(cc) => {
+                        let e = countries.entry(cc.clone()).or_insert((0, 0));
+                        e.0 += h.rx;
+                        e.1 += h.tx;
+                    }
+                    None => {
+                        unclassified.0 += h.rx;
+                        unclassified.1 += h.tx;
+                    }
                 }
                 if hosts.len() < 25 {
-                    let name = ip.and_then(|ip| s.resolver.lookup(ip));
+                    let name = ip.and_then(|ip| s.lookup_host(ip));
                     hosts.push(json!({"name": name.unwrap_or_else(|| h.ip.clone()), "ip": h.ip, "rx": h.rx, "tx": h.tx, "app": h.top_app, "country": cc}));
                 }
             }
@@ -612,6 +670,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                         json!({"code": c, "rx": r, "tx": x, "apps": apps.iter().take(3).map(|(a, _)| a).collect::<Vec<_>>()})
                     }).collect::<Vec<_>>(),
                     "local": {"rx": lan.0, "tx": lan.1},
+                    "unclassified": {"rx": unclassified.0, "tx": unclassified.1},
                     "flows_available": s.procnet_error.is_none(),
                     "geo": s.geo.is_some(),
                 }),
@@ -635,17 +694,17 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 let mut hosts: Vec<Value> = Vec::new();
                 for c in conns {
                     if seen.insert(c.remote_addr) && hosts.len() < 40 {
-                        let name = s.resolver.lookup(c.remote_addr);
+                        let name = s.lookup_host(c.remote_addr);
                         let cc = s.geo.as_ref().and_then(|g| g.country(c.remote_addr));
                         hosts.push(json!({"name": name.unwrap_or_else(|| c.remote_addr.to_string()), "country": cc}));
                     }
                 }
-                let rate = s.app_rates.get(&conns[0].process).copied().unwrap_or((0, 0));
+                let rate = s.app_rates.get(key).copied().unwrap_or((0, 0));
                 apps.insert(
                     key.clone(),
                     json!({"name": conns[0].process, "exe": exe, "active": true, "in_blocked": b.as_ref().map(|b| b.inbound).unwrap_or(false),
                            "out_blocked": b.as_ref().map(|b| b.outbound).unwrap_or(false), "hosts": hosts, "rx": rate.0, "tx": rate.1,
-                           "spark": s.spark.get(&conns[0].process).map(|h| h.iter().copied().collect::<Vec<_>>()).unwrap_or_default(),
+                           "spark": s.spark.get(key).map(|h| h.iter().copied().collect::<Vec<_>>()).unwrap_or_default(),
                            "protected": is_protected(&exe)}),
                 );
             }
@@ -710,6 +769,126 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 _ => json_resp(json!({"error": "missing exe/blocked"}), 400),
             }
         }
+        (Method::Get, "/api/budget") => {
+            let (limit_gb, day) = {
+                let s = state.lock().unwrap();
+                (s.settings.budget_gb, s.settings.budget_day)
+            };
+            let start = conwatch_core::budget::cycle_start(now_secs(), day);
+            let (rx, tx) = store.lock().unwrap().usage_since(start).unwrap_or((0, 0));
+            json_resp(json!({"limit_gb": limit_gb, "cycle_start": start, "used": rx + tx, "rx": rx, "tx": tx}), 200)
+        }
+        (Method::Get, "/api/stats") => {
+            let st = store.lock().unwrap().stats();
+            let s = state.lock().unwrap();
+            let geo_date = ["dbip-country-lite.mmdb", "GeoLite2-Country.mmdb"]
+                .iter()
+                .filter_map(|n| std::fs::metadata(data_dir().join(n)).ok())
+                .filter_map(|m| m.modified().ok())
+                .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .max();
+            json_resp(
+                json!({
+                    "storage": st, "etw": s.procnet_error.is_none(), "etw_error": s.procnet_error,
+                    "geo_updated": geo_date, "modules": s.modules.len(), "resolver_on": s.settings.reverse_dns,
+                    "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
+                }),
+                200,
+            )
+        }
+        (Method::Get, "/api/export.csv") => {
+            let since = (now_secs() - range) / 60 * 60;
+            let bd = store.lock().unwrap().breakdown_since(since, 100_000, 100_000).unwrap_or_default();
+            let csv_cell = |v: &str| {
+                // Quote, and defuse spreadsheet formulas.
+                let v = if v.starts_with(['=', '+', '-', '@']) { format!("'{v}") } else { v.to_string() };
+                format!("\"{}\"", v.replace('"', "\"\""))
+            };
+            let mut out = String::from("kind,name,rx_bytes,tx_bytes,top_app\r\n");
+            for (a, r, t) in &bd.apps {
+                out += &format!("app,{},{r},{t},\r\n", csv_cell(a));
+            }
+            for h in &bd.hosts {
+                out += &format!("host,{},{},{},{}\r\n", csv_cell(&h.ip), h.rx, h.tx, csv_cell(&h.top_app));
+            }
+            for (p, udp, r, t) in &bd.ports {
+                out += &format!("port,{},{r},{t},\r\n", csv_cell(&format!("{}/{p}", if *udp { "udp" } else { "tcp" })));
+            }
+            let resp = Response::from_string(out)
+                .with_header(Header::from_bytes("Content-Type", "text/csv; charset=utf-8").unwrap())
+                .with_header(Header::from_bytes("Content-Disposition", "attachment; filename=\"conwatch-export.csv\"").unwrap());
+            let _ = req.respond(resp);
+            return;
+        }
+        (Method::Post, "/api/network/name") => {
+            let b = read_body(&mut req);
+            match (b["mac"].as_str(), b["name"].as_str()) {
+                (Some(mac), Some(name)) if mac.len() <= 32 => match store.lock().unwrap().set_device_name(mac, name) {
+                    Ok(()) => json_resp(json!({"ok": true}), 200),
+                    Err(e) => json_resp(json!({"error": e}), 500),
+                },
+                _ => json_resp(json!({"error": "missing mac/name"}), 400),
+            }
+        }
+        (Method::Post, "/api/profiles") => {
+            let b = read_body(&mut req);
+            let (action, name) = (b["action"].as_str().unwrap_or(""), b["name"].as_str().unwrap_or("").trim().to_string());
+            if name.is_empty() || name.len() > 40 {
+                json_resp(json!({"error": "profile name must be 1-40 characters"}), 400)
+            } else {
+                match action {
+                    "save" | "delete" => {
+                        let mut new = state.lock().unwrap().settings.clone();
+                        if action == "save" {
+                            let exes: Vec<String> = firewall::blocked().into_iter().filter(|b| b.inbound && b.outbound).map(|b| b.exe).collect();
+                            new.profiles.insert(name.clone(), exes);
+                        } else {
+                            new.profiles.remove(&name);
+                        }
+                        let new = new.sanitized();
+                        match new.save(&settings_path()) {
+                            Ok(()) => {
+                                state.lock().unwrap().settings = new;
+                                json_resp(json!({"ok": true}), 200)
+                            }
+                            Err(e) => json_resp(json!({"error": e}), 500),
+                        }
+                    }
+                    "preview" | "apply" => {
+                        let want: Vec<String> = state.lock().unwrap().settings.profiles.get(&name).cloned().unwrap_or_default();
+                        let cur: Vec<String> = match firewall::try_blocked() {
+                            Ok(c) => c.into_iter().filter(|b| b.inbound && b.outbound).map(|b| b.exe).collect(),
+                            Err(e) => {
+                                let _ = req.respond(json_resp(json!({"error": e}), 500));
+                                return;
+                            }
+                        };
+                        let has = |l: &[String], e: &str| l.iter().any(|x| x.eq_ignore_ascii_case(e));
+                        let to_block: Vec<String> = want.iter().filter(|e| !has(&cur, e) && !is_protected(e)).cloned().collect();
+                        let to_unblock: Vec<String> = cur.iter().filter(|e| !has(&want, e)).cloned().collect();
+                        let mut errors: Vec<String> = Vec::new();
+                        if action == "apply" {
+                            for e in &to_block {
+                                if let Err(err) = firewall::block(e) {
+                                    errors.push(format!("{e}: {err}"));
+                                }
+                            }
+                            for e in &to_unblock {
+                                if let Err(err) = firewall::unblock(e) {
+                                    errors.push(format!("{e}: {err}"));
+                                }
+                            }
+                            if let Ok(nb) = firewall::try_blocked() {
+                                state.lock().unwrap().blocked = nb;
+                            }
+                        }
+                        json_resp(json!({"ok": errors.is_empty(), "block": to_block, "unblock": to_unblock, "errors": errors, "applied": action == "apply"}), if errors.is_empty() { 200 } else { 500 })
+                    }
+                    _ => json_resp(json!({"error": "unknown action"}), 400),
+                }
+            }
+        }
         (Method::Get, "/api/alerts") => {
             let important = q.get("filter").map(|f| f != "all").unwrap_or(true);
             let since = if range >= 31 * 86400 { 0 } else { now_secs() - range };
@@ -720,7 +899,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 .into_iter()
                 .map(|r| {
                     // "... first network connection to <ip>" -> attach a host name when known.
-                    let host = r.alert.message.rsplit_once(" to ").and_then(|(_, ip)| ip.parse::<IpAddr>().ok()).and_then(|ip| s.resolver.lookup(ip));
+                    let host = r.alert.message.rsplit_once(" to ").and_then(|(_, ip)| ip.parse::<IpAddr>().ok()).and_then(|ip| s.lookup_host(ip));
                     json!({"id": r.id, "ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message, "read": r.read, "host": host})
                 })
                 .collect();
@@ -731,7 +910,10 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             json_resp(json!({"ok": true}), 200)
         }
         (Method::Get, "/api/network") => {
-            let devs = store.lock().unwrap().devices().unwrap_or_default();
+            let (devs, dev_names) = {
+                let st = store.lock().unwrap();
+                (st.devices().unwrap_or_default(), st.device_names())
+            };
             let s = state.lock().unwrap();
             let mut devs = devs;
             let gws = lan::default_gateways();
@@ -751,7 +933,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                     let is_me = me.contains(&d.ip);
                     let gateway = gws.contains(&d.ip) || (gws.is_empty() && d.ip.ends_with(".1"));
                     let kind = if is_me { "computer" } else { vendor::kind(v, gateway) };
-                    json!({"ip": d.ip, "mac": d.mac, "vendor": v, "kind": kind, "me": is_me, "online": is_me || s.online.contains(&d.mac), "first_seen": d.first_seen, "last_seen": d.last_seen})
+                    json!({"ip": d.ip, "mac": d.mac, "name": dev_names.get(&d.mac), "vendor": v, "kind": kind, "me": is_me, "online": is_me || s.online.contains(&d.mac), "first_seen": d.first_seen, "last_seen": d.last_seen})
                 })
                 .collect();
             json_resp(json!({"devices": list, "scanning": s.scanning, "auto_scan": s.settings.auto_scan}), 200)

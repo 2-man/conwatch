@@ -62,3 +62,12 @@ program zwalnia widok WebView2 (zostaje ok. 45 MB RAM i zbieranie danych w tle).
 ## Licencja
 
 Apache License 2.0 – zob. [LICENSE](LICENSE). ConWatch nie jest powiązany z GlassWire.
+
+### Dodatkowe możliwości (0.2+)
+
+- **Budżet danych**: miesięczny limit w GB, cykl od wybranego dnia (UTC), alerty przy 80% i 100%, pasek na zakładce Traffic.
+- **Profile zapory**: zapisz zestaw zablokowanych aplikacji (np. Dom, Hotspot) i przełączaj go z podglądem zmian (Settings).
+- **Nazwy własne urządzeń** w zakładce Network, **eksport CSV** (aplikacje, hosty, porty), tryb oszczędny, wyłączenie reverse DNS.
+- **Przejrzystość pomiarów** (Settings → What ConWatch measures): stan ETW, rozmiar historii, data bazy krajów.
+- Moduły ładowane są tylko z `%LOCALAPPDATA%\ConWatch\modules` (lub katalogu z `CONWATCH_MODULES_DIR`).
+- Budowanie z eksperymentalnym backendem WFP: `cargo build --release --features wfp` (testowane w CI jako osobny wariant).

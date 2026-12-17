@@ -1,5 +1,6 @@
 //! ConWatch core: event model, module API and platform network monitors.
 
+pub mod budget;
 pub mod builtin;
 pub mod engine;
 pub mod event;
