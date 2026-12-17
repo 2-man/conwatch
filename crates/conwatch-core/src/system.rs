@@ -16,8 +16,8 @@ pub struct SystemSample {
     pub gpu: f32,
 }
 
-/// GPU utilisation from the Windows performance counters (via `typeperf`), polled by a helper thread only
-/// while somebody looks at it (it spawns a process, so it must not run all the time).
+/// GPU utilisation from the Windows performance counters (PDH, native API, no child process).
+/// Measured by a helper thread only while somebody looks at the System view.
 struct GpuProbe {
     value: std::sync::Arc<std::sync::atomic::AtomicI32>,
 }
@@ -29,24 +29,58 @@ pub fn want_gpu(now: i64) {
     WANTED_AT.store(now, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Parse the two CSV lines of `typeperf -sc 1` into the busiest engine type's total percentage.
-pub fn parse_gpu_csv(text: &str) -> Option<f32> {
-    let rows: Vec<Vec<String>> = text
-        .lines()
-        .filter(|l| l.starts_with('"'))
-        .map(|l| l.trim().trim_matches('"').split("\",\"").map(|c| c.to_string()).collect())
-        .collect();
-    if rows.len() < 2 {
-        return None;
+/// Busiest engine of the busiest GPU, from counter instances like
+/// `pid_12_luid_0x0_0xD7AB_phys_0_eng_0_engtype_3D` with their utilisation. Per GPU (LUID) and engine type the
+/// percentages of all processes add up; the result is the largest such sum, capped to 0..100.
+pub fn gpu_percent(instances: &[(String, f64)]) -> Option<f32> {
+    let mut sums: std::collections::HashMap<(String, String), f64> = Default::default();
+    for (name, v) in instances {
+        let Some(typ) = name.split("engtype_").nth(1) else { continue };
+        let luid = name.split("luid_").nth(1).and_then(|r| r.split("_phys").next()).unwrap_or("");
+        *sums.entry((luid.to_string(), typ.to_string())).or_default() += v.max(0.0);
     }
-    let mut by_type: std::collections::HashMap<String, f32> = Default::default();
-    for (h, v) in rows[0].iter().zip(rows[1].iter()).skip(1) {
-        let Some(t) = h.split("engtype_").nth(1).and_then(|t| t.split(')').next()) else { continue };
-        if let Ok(x) = v.trim().parse::<f32>() {
-            *by_type.entry(t.to_string()).or_default() += x;
+    sums.values().cloned().fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v)))).map(|v| v.clamp(0.0, 100.0) as f32)
+}
+
+/// Read "\GPU Engine(*)\Utilization Percentage" once (two collections 1 s apart, as rate counters need).
+#[cfg(windows)]
+fn read_gpu_counters() -> Option<Vec<(String, f64)>> {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::System::Performance::*;
+    unsafe {
+        let mut query = 0isize;
+        if PdhOpenQueryW(None, 0, &mut query) != 0 {
+            return None;
         }
+        let mut counter = 0isize;
+        let mut out = None;
+        if PdhAddEnglishCounterW(query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut counter) == 0 {
+            PdhCollectQueryData(query);
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            if PdhCollectQueryData(query) == 0 {
+                let (mut bytes, mut count) = (0u32, 0u32);
+                // First call reports the needed buffer size (PDH_MORE_DATA).
+                PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
+                if bytes > 0 {
+                    let mut buf = vec![0u8; bytes as usize + 64];
+                    let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                    if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items)) == 0 {
+                        let mut v = Vec::with_capacity(count as usize);
+                        for i in 0..count as usize {
+                            let it = &*items.add(i);
+                            let name: PWSTR = it.szName;
+                            if it.FmtValue.CStatus == 0 && !name.is_null() {
+                                v.push((name.to_string().unwrap_or_default(), it.FmtValue.Anonymous.doubleValue));
+                            }
+                        }
+                        out = Some(v);
+                    }
+                }
+            }
+        }
+        PdhCloseQuery(query);
+        out
     }
-    by_type.values().cloned().fold(None, |m: Option<f32>, v| Some(m.map_or(v, |m| m.max(v)))).map(|v| v.clamp(0.0, 100.0))
 }
 
 impl GpuProbe {
@@ -58,14 +92,12 @@ impl GpuProbe {
         {
             let v = value.clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(4));
+                std::thread::sleep(std::time::Duration::from_secs(3));
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
                 if now - WANTED_AT.load(Ordering::Relaxed) > 30 {
                     continue;
                 }
-                let mut c = std::process::Command::new("typeperf");
-                c.args(["\\GPU Engine(*)\\Utilization Percentage", "-sc", "1"]);
-                let out = crate::no_window(&mut c).output().ok().and_then(|o| parse_gpu_csv(&String::from_utf8_lossy(&o.stdout)));
+                let out = read_gpu_counters().and_then(|i| gpu_percent(&i));
                 v.store(out.map(|x| (x * 100.0) as i32).unwrap_or(-100), Ordering::Relaxed);
             });
         }
@@ -124,10 +156,18 @@ impl SystemSampler {
 mod tests {
     use super::*;
     #[test]
-    fn parses_gpu_counters() {
-        let t = "\"(PDH-CSV 4.0)\",\"\\\\H\\GPU Engine(pid_1_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\H\\GPU Engine(pid_2_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\H\\GPU Engine(pid_2_eng_1_engtype_Copy)\\Utilization Percentage\"\n\"12/17/2026 10:00:00.000\",\"10.5\",\"20\",\"3\"\n";
-        assert_eq!(parse_gpu_csv(t), Some(30.5));
-        assert_eq!(parse_gpu_csv("nothing"), None);
+    fn gpu_percent_is_per_gpu_and_engine() {
+        let i = |n: &str, v: f64| (n.to_string(), v);
+        let inst = vec![
+            i("pid_1_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 10.5),
+            i("pid_2_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 20.0),
+            i("pid_2_luid_0x0_0xA_phys_0_eng_1_engtype_Copy", 3.0),
+            i("pid_3_luid_0x0_0xB_phys_1_eng_0_engtype_3D", 40.0),
+        ];
+        assert_eq!(gpu_percent(&inst), Some(40.0), "two GPUs must not be added together");
+        assert_eq!(gpu_percent(&inst[..3]), Some(30.5));
+        assert_eq!(gpu_percent(&[i("pid_1_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 250.0)]), Some(100.0));
+        assert_eq!(gpu_percent(&[]), None);
     }
 
     #[test]

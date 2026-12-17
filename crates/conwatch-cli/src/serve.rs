@@ -224,9 +224,30 @@ fn plan_id(changes: &[Change]) -> String {
     format!("{:016x}-{}", h.finish(), changes.len())
 }
 
+/// Only one firewall-changing operation at a time (a rollback must not undo someone else's change).
+static FW_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_rules_locked() -> Result<Vec<Blocked>, String> {
+    let _fw = fw_guard();
+    firewall::try_blocked()
+}
+
+fn fw_guard() -> std::sync::MutexGuard<'static, ()> {
+    FW_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a rollback achieved.
+#[derive(Debug, PartialEq)]
+enum Rollback {
+    /// The rules were read back and match the state before the operation.
+    Restored,
+    /// Rules that still differ from the original (or "unknown" if the state could not be read).
+    Differs(Vec<String>),
+}
+
 /// Apply the changes, verify by reading the rules back, and undo everything on any failure.
-/// Err = (errors, whether the rollback succeeded).
-fn apply_changes(changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<String>, bool)> {
+/// The rollback is itself verified by a final read; Err = (errors, rollback result).
+fn apply_changes(changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<String>, Rollback)> {
     let run = |c: &Change| if c.block { firewall::block_dir(&c.exe, c.dir) } else { firewall::unblock_dir(&c.exe, c.dir) };
     let mut errors: Vec<String> = Vec::new();
     for c in changes {
@@ -251,13 +272,39 @@ fn apply_changes(changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<Stri
     if errors.is_empty() {
         return Ok(());
     }
-    // Roll back: restore the rules we saw before touching anything.
+    Err((errors, rollback(before, &run)))
+}
+
+/// Try every step needed to get back to `before` (not stopping at the first failure), then read the
+/// rules again and report anything that still differs.
+fn rollback(before: &[Blocked], run: &dyn Fn(&Change) -> Result<(), String>) -> Rollback {
     let want: Vec<ProfileRule> = before.iter().map(|b| ProfileRule { exe: b.exe.clone(), inbound: b.inbound, outbound: b.outbound }).collect();
-    let rolled_back = match firewall::try_blocked() {
-        Ok(now) => plan_profile_raw(&want, &now).iter().all(|c| run(c).is_ok()),
-        Err(_) => false,
-    };
-    Err((errors, rolled_back))
+    let mut problems: Vec<String> = Vec::new();
+    match firewall::try_blocked() {
+        Ok(now) => {
+            for c in plan_profile_raw(&want, &now) {
+                if let Err(e) = run(&c) {
+                    problems.push(format!("{} ({}): {e}", c.exe, c.dir.tag()));
+                }
+            }
+        }
+        Err(e) => problems.push(format!("could not read the rules to undo: {e}")),
+    }
+    match firewall::try_blocked() {
+        Ok(now) => {
+            for c in plan_profile_raw(&want, &now) {
+                problems.push(format!("{} ({}) is still {}", c.exe, c.dir.tag(), if c.block { "allowed" } else { "blocked" }));
+            }
+        }
+        Err(e) => problems.push(format!("final state unknown: {e}")),
+    }
+    problems.sort();
+    problems.dedup();
+    if problems.is_empty() {
+        Rollback::Restored
+    } else {
+        Rollback::Differs(problems)
+    }
 }
 
 /// Like `plan_profile` but also re-blocks protected files (used only to restore a previous state).
@@ -288,6 +335,9 @@ fn update_profile(state: &Shared, name: &str, rules: Option<Vec<ProfileRule>>) -
             }
         }
     }
+    if let Err(e) = new.check_profiles() {
+        return json_resp(json!({"error": e}), 400);
+    }
     let new = new.sanitized();
     match new.save(&settings_path()) {
         Ok(()) => {
@@ -316,10 +366,20 @@ fn process_stem(exe: &str) -> String {
 type Row = (String, String, String, u16, bool, u64, u64, bool);
 
 /// Work handed to the database writer thread.
+static DB_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DB_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DB_LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+fn note_write_error(e: &str) {
+    DB_ERRORS.fetch_add(1, Ordering::Relaxed);
+    *DB_LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = e.to_string();
+    eprintln!("database write failed: {e}");
+}
+
 struct Batch {
     flows: Vec<(i64, Row)>,
     events: Vec<(i64, Event)>,
-    ifaces: Vec<(String, u64, u64)>,
+    ifaces: Vec<conwatch_core::storage::IfaceBatch>,
     prune_days: Option<i64>,
 }
 
@@ -350,8 +410,11 @@ fn collector(state: Shared, store: Store) {
     let mut etw_seen: HashSet<String> = HashSet::new();
     let started = std::time::Instant::now();
     let mut pending_flows: Vec<(i64, Row)> = Vec::new();
+    let mut iface_acc: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut iface_last_flush = now_secs();
     let writer = {
-        let (tx, rx) = std::sync::mpsc::channel::<Batch>();
+        // Bounded queue: if the disk stalls we count dropped ticks instead of growing without limit.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(256);
         let store = store.clone();
         thread::spawn(move || {
             for b in rx {
@@ -361,13 +424,13 @@ fn collector(state: Shared, store: Store) {
                     .iter()
                     .map(|(m, (a, x, ip, p, u, rx, tx, lan))| Flow { minute: *m, app: a, exe: x, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
                     .collect();
-                let _ = st.add_flows(&flows);
-                let _ = st.record_all_at(&b.events);
-                if let Some((ts, _)) = b.events.first() {
-                    let _ = st.record_ifaces(*ts, &b.ifaces);
+                if let Err(e) = st.write_batch(&flows, &b.events, &b.ifaces) {
+                    note_write_error(&e);
                 }
                 if let Some(days) = b.prune_days {
-                    let _ = st.prune(days);
+                    if let Err(e) = st.prune(days) {
+                        note_write_error(&format!("prune: {e}"));
+                    }
                 }
             }
         });
@@ -388,12 +451,13 @@ fn collector(state: Shared, store: Store) {
     let mut tick = 0u64;
     let mut last_drain = std::time::Instant::now();
     // Budget alert level already raised in this cycle; persisted so a restart does not repeat it.
-    let mut budget_state: (i64, u8) = store
+    // Keyed by cycle start, limit and interface: another interface or limit is a different budget.
+    let mut budget_state: (String, u8) = store
         .lock()
         .unwrap()
         .kv_get("budget_state")
-        .and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-        .unwrap_or((0, 0));
+        .and_then(|v| v.rsplit_once('#').and_then(|(a, b)| Some((a.to_string(), b.parse().ok()?))))
+        .unwrap_or((String::new(), 0));
     loop {
         thread::sleep(Duration::from_secs(1));
         let mut events = mon.poll().unwrap_or_default();
@@ -419,16 +483,17 @@ fn collector(state: Shared, store: Store) {
                         names.insert(k.pid, n.clone());
                         n
                     }
-                    None => names.get(&k.pid).cloned().unwrap_or_else(|| {
-                        // Process already gone: use the image recorded when it started.
+                    None => {
+                        // Process already gone. The image recorded at its start is authoritative: a PID can be
+                        // reused, so it wins over names remembered from an earlier process with the same PID.
                         match counters.image_of(k.pid) {
                             Some(p) => {
-                                exes.entry(k.pid).or_insert_with(|| p.clone());
+                                exes.insert(k.pid, p.clone());
                                 std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(p)
                             }
-                            None => format!("pid {}", k.pid),
+                            None => names.get(&k.pid).cloned().unwrap_or_else(|| format!("pid {}", k.pid)),
                         }
-                    }),
+                    }
                 };
                 // Live rates are keyed by executable path so two different "app.exe" stay apart.
                 if let Some(x) = mon.exe_of(k.pid) {
@@ -533,7 +598,8 @@ fn collector(state: Shared, store: Store) {
                 let used = { let (r, t) = budget_usage(&store, &iface, start); r + t };
                 let limit = limit_gb as u64 * 1_000_000_000;
                 let level: u8 = if used >= limit { 2 } else if used * 10 >= limit * 8 { 1 } else { 0 };
-                let prev = if budget_state.0 == start { budget_state.1 } else { 0 };
+                let key = format!("{start}|{limit_gb}|{iface}");
+                let prev = if budget_state.0 == key { budget_state.1 } else { 0 };
                 if level > prev {
                     let (lvl, msg) = if level == 2 {
                         (AlertLevel::Critical, format!("Data budget reached: {:.1} GB of {} GB used this cycle", used as f64 / 1e9, limit_gb))
@@ -542,9 +608,9 @@ fn collector(state: Shared, store: Store) {
                     };
                     all.push(Event::Alert(Alert { level: lvl, source: "data-budget".into(), message: msg, exe: None }));
                 }
-                let next = (start, level.max(prev));
+                let next = (key, level.max(prev));
                 if next != budget_state {
-                    store.lock().unwrap().kv_set("budget_state", &format!("{}:{}", next.0, next.1));
+                    store.lock().unwrap().kv_set("budget_state", &format!("{}#{}", next.0, next.1));
                 }
                 budget_state = next;
             }
@@ -600,14 +666,35 @@ fn collector(state: Shared, store: Store) {
         let stamp = now_secs();
         let prune_days = if tick.is_multiple_of(3600) { Some(state.lock().unwrap().settings.retention_days as i64) } else { None };
         if !pending_flows.is_empty() || !all.is_empty() || prune_days.is_some() {
-            let _ = writer.send(Batch { flows: std::mem::take(&mut pending_flows), events: all.into_iter().map(|e| (stamp, e)).collect(), ifaces: traffic.ifaces().to_vec(), prune_days });
+            // Per-interface bytes are summed in memory and written every 30 s or when the minute changes.
+            for (n, r, t) in traffic.ifaces() {
+                let e = iface_acc.entry(n.clone()).or_insert((0, 0));
+                e.0 += r;
+                e.1 += t;
+            }
+            let mut ifaces = Vec::new();
+            if !iface_acc.is_empty() && (stamp % 30 == 0 || stamp / 60 != iface_last_flush / 60) {
+                ifaces.push((stamp - 1, iface_acc.drain().map(|(n, (r, t))| (n, r, t)).collect()));
+                iface_last_flush = stamp;
+            }
+            let batch = Batch { flows: std::mem::take(&mut pending_flows), events: all.into_iter().map(|e| (stamp, e)).collect(), ifaces, prune_days };
+            if let Err(e) = writer.try_send(batch) {
+                // Queue full (disk stalled) or writer gone: the tick is lost, and we say so.
+                DB_DROPPED.fetch_add(1, Ordering::Relaxed);
+                note_write_error(&format!("write queue unavailable: {e}"));
+            }
         }
 
-        let sample = sysmon.sample(now_secs());
+        // CPU/memory/disk history is only for the System view: while nobody has looked at the dashboard
+        // for two minutes (tray only), sample it every 10th second instead of every second.
+        let watched = now_secs() - LAST_API.load(Ordering::Relaxed) < 120;
         let mut s = state.lock().unwrap();
-        s.sys_hist.push_back(sample);
-        if s.sys_hist.len() > 3600 {
-            s.sys_hist.pop_front();
+        if watched || tick.is_multiple_of(10) {
+            let sample = sysmon.sample(now_secs());
+            s.sys_hist.push_back(sample);
+            if s.sys_hist.len() > 3600 {
+                s.sys_hist.pop_front();
+            }
         }
         // sparkline history per application (last 40 seconds)
         let tracked: HashSet<String> = s.spark.keys().cloned().chain(rates.keys().cloned()).collect();
@@ -755,7 +842,11 @@ fn service_name(port: u16, udp: bool) -> &'static str {
     }
 }
 
+/// Unix time of the last request from a dashboard window (idle = running in the tray only).
+static LAST_API: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 fn handle(mut req: Request, state: &Shared, store: &Store) {
+    LAST_API.store(now_secs(), Ordering::Relaxed);
     // Reject DNS-rebinding: only accept requests addressed to the loopback host.
     let host_ok = req.headers().iter().any(|h| {
         h.field.equiv("Host") && {
@@ -777,7 +868,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
         let _ = req.respond(json_resp(json!({"error": "forbidden"}), 403));
         return;
     }
-    let range = q.get("range").and_then(|r| r.parse::<i64>().ok()).unwrap_or(300).clamp(60, 31 * 86400);
+    let range = q.get("range").and_then(|r| r.parse::<i64>().ok()).unwrap_or(300).clamp(60, 400 * 86400);
 
     let resp = match (&method, path.as_str()) {
         (Method::Get, "/") => {
@@ -988,6 +1079,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
         }
         (Method::Post, "/api/firewall") => {
             let b = read_body(&mut req);
+            let _fw = fw_guard();
             let (exe, dir, blocked) = (b["exe"].as_str().map(String::from), b["dir"].as_str().unwrap_or("both").to_string(), b["blocked"].as_bool());
             match (exe, blocked) {
                 (Some(exe), Some(blocked)) => {
@@ -1047,6 +1139,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             if !s.module_infos.iter().any(|m| format!("{}:{}", m.name, m.fingerprint) == id) {
                 json_resp(json!({"error": "unknown module (changed or removed since the list was loaded)"}), 404)
             } else {
+                let id_str = id.clone();
                 let mut new = s.settings.clone();
                 new.trusted_modules.retain(|t| *t != id);
                 if trust {
@@ -1055,6 +1148,11 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 let new = new.sanitized();
                 match new.save(&settings_path()) {
                     Ok(()) => {
+                        for m in s.module_infos.iter_mut() {
+                            if format!("{}:{}", m.name, m.fingerprint) == id_str {
+                                m.trusted = trust;
+                            }
+                        }
                         s.settings = new;
                         json_resp(json!({"ok": true, "restart_required": true}), 200)
                     }
@@ -1112,7 +1210,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             if app.is_empty() && exe.is_empty() {
                 json_resp(json!({"error": "missing app/exe"}), 400)
             } else {
-                let since = now_secs() - range;
+                let since = (now_secs() - range) / 60 * 60;
                 let bucket = (range / 150).max(60);
                 let (series, hosts) = store.lock().unwrap().app_history(&app, &exe, since, bucket).unwrap_or_default();
                 let s = state.lock().unwrap();
@@ -1126,7 +1224,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                     })
                     .collect();
                 let (rx, tx) = series.iter().fold((0u64, 0u64), |a, x| (a.0 + x.1, a.1 + x.2));
-                json_resp(json!({"app": app, "exe": exe, "range": range, "bucket": bucket, "now": now_secs(), "series": series, "hosts": hosts, "total": {"rx": rx, "tx": tx}, "flows_available": s.procnet_error.is_none()}), 200)
+                json_resp(json!({"retention_days": s.settings.retention_days, "app": app, "exe": exe, "range": range, "bucket": bucket, "now": now_secs(), "series": series, "hosts": hosts, "total": {"rx": rx, "tx": tx}, "flows_available": s.procnet_error.is_none()}), 200)
             }
         }
         (Method::Get, "/api/budget") => {
@@ -1137,7 +1235,8 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let start = conwatch_core::budget::cycle_start(now_secs(), day);
             let (rx, tx) = budget_usage(store, &iface, start);
             let next = conwatch_core::budget::cycle_start(start + 32 * 86400, day);
-            json_resp(json!({"limit_gb": limit_gb, "cycle_start": start, "cycle_end": next, "iface": iface, "used": rx + tx, "rx": rx, "tx": tx}), 200)
+            let first = store.lock().unwrap().first_minute_since(start);
+            json_resp(json!({"limit_gb": limit_gb, "cycle_start": start, "cycle_end": next, "iface": iface, "first_ts": first, "used": rx + tx, "rx": rx, "tx": tx}), 200)
         }
         (Method::Get, "/api/ifaces") => {
             let l = store.lock().unwrap().interfaces();
@@ -1159,7 +1258,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json!({
                     "storage": st, "etw": s.procnet_error.is_none(), "etw_error": s.procnet_error,
                     "geo_updated": geo_date, "modules": s.modules.len(), "resolver_on": s.settings.reverse_dns,
-                    "modules_dropped": conwatch_core::external::dropped_events(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
+                    "modules_dropped": conwatch_core::external::dropped_events(), "db_dropped": DB_DROPPED.load(Ordering::Relaxed), "db_errors": DB_ERRORS.load(Ordering::Relaxed), "db_last_error": DB_LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
                 }),
                 200,
             )
@@ -1205,7 +1304,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json_resp(json!({"error": "profile name must be 1-40 characters"}), 400)
             } else {
                 match action {
-                    "save" => match firewall::try_blocked() {
+                    "save" => match read_rules_locked() {
                         // Never overwrite a profile with a guess: if the rules cannot be read, change nothing.
                         Err(e) => json_resp(json!({"error": format!("cannot read firewall rules: {e}")}), 500),
                         Ok(cur) => {
@@ -1215,6 +1314,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                     },
                     "delete" => update_profile(state, &name, None),
                     "preview" | "apply" => {
+                        let _fw = fw_guard();
                         let want = state.lock().unwrap().settings.profiles.get(&name).cloned();
                         let Some(want) = want else {
                             let _ = req.respond(json_resp(json!({"error": format!("no such profile: {name}")}), 404));
@@ -1241,7 +1341,13 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                             }
                             match result {
                                 Ok(()) => json_resp(json!({"ok": true, "applied": changes.len()}), 200),
-                                Err((errs, rolled_back)) => json_resp(json!({"ok": false, "errors": errs, "rolled_back": rolled_back}), 500),
+                                Err((errs, rb)) => {
+                                    let (restored, left) = match rb {
+                                        Rollback::Restored => (true, Vec::new()),
+                                        Rollback::Differs(v) => (false, v),
+                                    };
+                                    json_resp(json!({"ok": false, "errors": errs, "rolled_back": restored, "rollback_problems": left}), 500)
+                                }
                             }
                         }
                     }
@@ -1325,18 +1431,16 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             match serde_json::from_value::<Settings>(body) {
                 Err(e) => json_resp(json!({"error": e.to_string()}), 400),
                 Ok(mut new) => {
-                    // Profiles are edited only through /api/profiles (so concurrent saves cannot clobber each other).
-                    {
-                        let s = state.lock().unwrap();
-                        new.profiles = s.settings.profiles.clone();
-                        // Module approval has its own endpoint, so a settings save cannot approve code.
-                        new.trusted_modules = s.settings.trusted_modules.clone();
-                    }
+                    // One lock for the whole read-modify-write-save, so profile/module/settings saves
+                    // cannot overwrite each other with an older copy.
+                    let mut s = state.lock().unwrap();
+                    // Profiles are edited only through /api/profiles, module approval through its own endpoint.
+                    new.profiles = s.settings.profiles.clone();
+                    new.trusted_modules = s.settings.trusted_modules.clone();
                     let new = new.sanitized();
                     // Persist first; only a successful save changes the running settings.
                     match new.save(&settings_path()) {
                         Ok(()) => {
-                            let mut s = state.lock().unwrap();
                             s.spike_bps.store(new.spike_mb_s as u64 * 1024 * 1024, Ordering::Relaxed);
                             s.new_app_alerts.store(new.alert_new_apps, Ordering::Relaxed);
                             s.settings = new;

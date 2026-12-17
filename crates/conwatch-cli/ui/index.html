@@ -316,7 +316,7 @@ function dense(series,since,now,step){const m=new Map(series.map(([t,r,x])=>[t,[
 const TICKS=[1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,86400,172800,604800];
 // Called when new data arrives: complete buckets only, Gaussian smoothing (keeps the byte totals, rounds off bursts).
 function prepTraffic(){const o=S.ov,step=o.bucket,cur=Math.floor(o.now/step)*step;
- const d=dense(o.series,Math.floor((o.now-o.range)/step)*step-step*8-4,cur-step,step);
+ const d=dense(o.series,Math.floor((o.now-o.range)/step)*step-step*8-4,step>=60?cur:cur-step,step); /* long ranges: include the current, still-filling bucket (its rate is an average, not a partial sum) */
  // Buckets with no stored sample are missing data (ConWatch was not running, or the PC slept), not zero traffic.
  const have=new Set(o.series.map(p=>p[0])),gaps=[],minLen=Math.max(5,step*2);let g0=null;
  for(const p of d){if(!have.has(p[0])){if(g0===null)g0=p[0]}else if(g0!==null){if(p[0]-g0>=minLen)gaps.push([g0,p[0]]);g0=null}}
@@ -325,7 +325,7 @@ function prepTraffic(){const o=S.ov,step=o.bucket,cur=Math.floor(o.now/step)*ste
 function drawTraffic(){const o=S.ov,m=S.sm;if(!o||!m||!m.t.length||S.tab!=='traffic'||S.view!=='graph')return;const{x,w,h}=setup($('#cv'));
  const padB=26,bottom=h-padB,E=m.t[m.t.length-1];
  // The view edge follows the local clock (a fixed lag behind it), so motion is uniform and independent of when data arrives.
- const e=Math.min(E,Date.now()/1000-(m.step*1.5+4)),since=e-o.range,X=t=>(t-since)/o.range*w;
+ const e=Math.min(E,Date.now()/1000-(m.step>=60?8:m.step*1.5+4)),since=e-o.range,X=t=>(t-since)/o.range*w;
  let a=0,b=m.t.length-1;while(a<b&&m.t[a+1]<since)a++;while(b>a&&m.t[b-1]>e)b--;
  let peak=1024;for(let i=a;i<=b;i++)peak=Math.max(peak,m.rx[i],m.tx[i]);
  const target=nice(peak*1.12);S.ymax=S.ymax?S.ymax+(target-S.ymax)*(target>S.ymax?.25:.07):target;if(Math.abs(S.ymax-target)<target*.004)S.ymax=target;
@@ -387,7 +387,7 @@ function renderBreakdown(){const b=S.bd;if(!b||S.tab!=='traffic'||S.view!=='spli
   +col('Traffic Type',b.types,i=>`<span></span><span class="nm">${esc(i.name)}</span>`,noflow)
   +col('Countries',countries,i=>`${cc(i.code)||'<span></span>'}<span class="nm">${esc(i.name||cname(i.code))}</span>`,!b.flows_available?noflow:(b.geo?'No data yet':'Download the country database in Settings'),!b.geo&&b.flows_available?'Download the country database in Settings to see countries':'')}
 // Straight-line forecast for the end of the cycle (needs at least a day of data in the cycle).
-function budgetForecast(b,lim){const now=Date.now()/1000,el=now-b.cycle_start,tot=(b.cycle_end||0)-b.cycle_start;if(!tot||el<86400||b.used<=0)return'';const proj=b.used/el*tot;
+function budgetForecast(b,lim){const now=Date.now()/1000,el=now-Math.max(b.cycle_start,b.first_ts||b.cycle_start),tot=(b.cycle_end||0)-b.cycle_start;if(!tot||el<86400||b.used<=0)return'';const proj=b.used+b.used/el*Math.max(0,b.cycle_end-now);
  if(b.used>=lim)return'';const eta=(lim-b.used)/(b.used/el);
  return proj>lim?` · <span style="color:var(--warn)">at this pace you reach the limit about ${new Date((now+eta)*1000).toLocaleDateString()}</span>`:` · forecast for the cycle end: ${fmtB(proj)}`}
 function renderBudget(b){const el=$('#budget');if(!b||!b.limit_gb){el.style.display='none';return}const lim=b.limit_gb*1e9,pct=Math.min(100,b.used/lim*100),col=pct>=100?'var(--bad)':pct>=80?'var(--warn)':'var(--good)';
@@ -462,7 +462,7 @@ document.addEventListener('click',async e=>{if(e.target.id==='profSave'){const n
  const lines=pv.changes.map(c=>`${c.action==='block'?'BLOCK':'ALLOW'} ${c.dir==='in'?'incoming':'outgoing'}: ${c.exe}`).join('\n');
  if(!await confirmBox(`Apply profile "${name}"? These ${pv.changes.length} firewall change(s) will be made:\n${lines}`))return;
  const r=await post('/api/profiles',{action:'apply',name,plan_id:pv.plan_id});
- toast(r.ok?'Profile applied':('Failed'+(r.rolled_back?' (changes rolled back)':r.rolled_back===false?' (rollback incomplete – check the Firewall tab)':'')+': '+(r.errors||[r.error]).join('; ')));pollFw()});
+ toast(r.ok?'Profile applied':('Failed'+(r.rolled_back?' (changes rolled back and verified)':r.rolled_back===false?' (ROLLBACK INCOMPLETE: '+((r.rollback_problems||[]).slice(0,3).join('; ')||'unknown state')+' – check the Firewall tab)':'')+': '+(r.errors||[r.error]).join('; ')));pollFw()});
 document.addEventListener('change',e=>{if(e.target.id==='sBud')saveSet({budget_gb:Math.max(0,Math.floor(+e.target.value||0))});if(e.target.id==='sBudIf')saveSet({budget_iface:e.target.value});if(e.target.id==='sBudDay')saveSet({budget_day:Math.min(28,Math.max(1,Math.floor(+e.target.value||1)))});const s=e.target.closest('[data-sel]');if(s){s.checked?S.sel.add(s.dataset.sel):S.sel.delete(s.dataset.sel);renderFw()}});
 async function bulk(blocked){let ok=0,skipped=0;const failed=[];
  for(const exe of [...S.sel]){const a=S.fw.apps.find(a=>a.exe===exe);if(!a||(a.protected&&blocked)){skipped++;S.sel.delete(exe);continue}
@@ -486,7 +486,11 @@ function renderAlerts(){const d=S.al;if(!d)return;const groups=new Map();for(con
   const body=m?`${avatar(m[1])} <b>${esc(m[1])}</b> initiated its first network connection${m[2]?' to <b>'+esc(a.host||m[2])+'</b>':''}`:`<b>${esc(a.source)}</b> ${esc(a.message)}`;
   return `<div class="alert ${a.read?'':'unread'}"><span class="dot"></span><span class="tagnew ${m?'':a.level}">${m?'NEW':a.level==='critical'?'!':a.level==='warning'?'!':'i'}</span><div class="msg"><span class="app">${body}</span><div class="alact">${a.exe&&a.source==='auto-block'?`<a href="#" data-allowexe="${esc(a.exe)}" title="${esc(a.exe)}">Allow this app</a> `:''}${a.exe?`<a href="#" data-blockexe="${esc(a.exe)}" data-prot="${a.protected?1:0}" title="${esc(a.exe)}">Block this app</a>`:'<span class="mut" title="This alert was recorded without the program path">path unknown</span> '}<a href="#" data-mute="${esc(a.source)}">Mute “${esc(a.source)}”</a></div></div><div class="when"><div class="mut">${m?'First network activity':esc(a.source)}</div>${when}</div></div>`}).join('')}</div>`).join('')||'<div class="empty" style="padding:30px 0;text-align:center">No alerts in this period</div>')+(d.has_more?'<div style="text-align:center;padding:12px"><button class="pill" id="alMore">Load more</button></div>':'')}
 async function pollAlerts(more){const key=`filter=${$('#alFilter').value}&range=${$('#alRange').value}&q=${encodeURIComponent($('#alSearch').value)}`,off=more&&S.al&&S.alKey===key?S.al.alerts.length:0,seq=S.alSeq=(S.alSeq||0)+1;
- const d=await get(`/api/alerts?${key}&offset=${off}`);if(seq!==S.alSeq)return;if(off){d.alerts=S.al.alerts.concat(d.alerts)}S.al=d;S.alKey=key;renderAlerts()}
+ const d=await get(`/api/alerts?${key}&offset=${off}`);if(seq!==S.alSeq)return;
+ if(off){d.alerts=S.al.alerts.concat(d.alerts)}
+ else if(S.al&&S.alKey===key&&S.al.alerts.length>d.alerts.length&&d.alerts.length){ /* auto-refresh: keep the pages already loaded below the fresh first page */
+  const lastId=d.alerts[d.alerts.length-1].id;d.alerts=d.alerts.concat(S.al.alerts.filter(a=>a.id<lastId));d.has_more=S.al.has_more}
+ S.al=d;S.alKey=key;renderAlerts()}
 ['alFilter','alRange'].forEach(i=>$('#'+i).onchange=pollAlerts);$('#alSearch').oninput=()=>{clearTimeout(S.st);S.st=setTimeout(pollAlerts,250)};
 document.addEventListener('click',async e=>{const al=e.target.closest('[data-allowexe]');if(al){e.preventDefault();const exe=al.dataset.allowexe;if(!await confirmBox('Allow network access for:\n'+exe+'\nThe ConWatch block rules for this file are removed.'))return;const r=await post('/api/firewall',{exe,dir:'both',blocked:false});toast(r.error?r.error:'Allowed');return}
  const b=e.target.closest('[data-blockexe]'),m=e.target.closest('[data-mute]'),u=e.target.closest('[data-unmute]');
@@ -513,8 +517,8 @@ document.addEventListener('click',async e=>{const a=e.target.closest('[data-rena
 
 /* ---------- application history ---------- */
 const H={app:'',exe:''};
-async function loadHist(){const d=await get('/api/app_history?range='+$('#histR').value+'&app='+encodeURIComponent(H.app)+'&exe='+encodeURIComponent(H.exe));if(!d||d.error){$('#histMeta').textContent=(d&&d.error)||'Error';return}
- $('#histMeta').textContent=`Internet traffic of this application: ▼ ${fmtB(d.total.rx)} · ▲ ${fmtB(d.total.tx)}${d.flows_available?'':' (per-application data needs administrator rights)'}`;
+async function loadHist(){const my=H.seq=(H.seq||0)+1,rng=$('#histR').value,app=H.app,exe=H.exe;const d=await get('/api/app_history?range='+rng+'&app='+encodeURIComponent(app)+'&exe='+encodeURIComponent(exe));if(my!==H.seq||$('#hist').style.display==='none')return;if(!d||d.error){$('#histMeta').textContent=(d&&d.error)||'Error';return}
+ $('#histMeta').textContent=`Internet traffic of this application: ▼ ${fmtB(d.total.rx)} · ▲ ${fmtB(d.total.tx)}${d.flows_available?'':' (per-application data needs administrator rights)'}${d.range>d.retention_days*86400?' · history is kept for '+d.retention_days+' days, so older data does not exist':''}`;
  const{x,w,h}=setup($('#histC'));const n=Math.floor(d.range/d.bucket),t0=Math.floor((d.now-d.range)/d.bucket)*d.bucket;const m=new Map(d.series.map(r=>[r[0],r]));
  const rx=[],tx=[];for(let i=0;i<=n;i++){const r=m.get(t0+i*d.bucket);rx.push(r?r[1]:0);tx.push(r?r[2]:0)}
  const mx=nice(Math.max(1024,...rx.map((v,i)=>v+tx[i]))*1.1),X=i=>i/Math.max(1,n)*w,Y=v=>h-18-(v/mx)*(h-30);
@@ -524,7 +528,7 @@ async function loadHist(){const d=await get('/api/app_history?range='+$('#histR'
  const mh=Math.max(1,...d.hosts.map(r=>r.rx+r.tx));
  $('#histH').innerHTML='<h3 style="margin:12px 0 4px">Top hosts</h3>'+(d.hosts.length?d.hosts.map(r=>`<div class="row">${cc(r.country)||avatar(H.app||'?')}<span class="nm" title="${esc(r.ip)}">${esc(r.name)}</span><span class="nowrap mut">${fmtB(r.rx+r.tx)}</span></div>`).join(''):'<div class="empty">No internet traffic recorded for this period</div>')}
 document.addEventListener('click',e=>{const a=e.target.closest('[data-hist]');if(!a)return;e.preventDefault();H.app=a.dataset.hist;H.exe=a.dataset.histexe;$('#histT').textContent=H.app+(H.exe?'':' (path unknown)');$('#hist').style.display='flex';loadHist()});
-$('#histR').onchange=loadHist;$('#histX').onclick=()=>{$('#hist').style.display='none'};$('#hist').addEventListener('click',e=>{if(e.target.id==='hist')$('#hist').style.display='none'});
+$('#histR').onchange=loadHist;$('#histX').onclick=()=>{H.seq=(H.seq||0)+1;$('#hist').style.display='none'};$('#hist').addEventListener('click',e=>{if(e.target.id==='hist')$('#hist').style.display='none'});
 
 /* ---------- system ---------- */
 function lineChart(id,vals,max,col){const{x,w,h}=setup($(id));vals=gaussSmooth(vals,1.5);const n=vals.length;if(n<2)return;const X=i=>i/(n-1)*w,Y=v=>h-6-(v/max)*(h-26);
@@ -569,7 +573,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-trus
  if(!x.trusted&&!await confirmBox(`Approve module “${x.name}”?\n\nIt will run this command with YOUR user rights every time ConWatch starts:\n${x.command}\n\nFolder: ${x.dir}\nIf its files change, you must approve it again.`))return;
  const r=await post('/api/modules/trust',{id:x.name+':'+x.fingerprint,trust:!x.trusted});toast(r.ok?(x.trusted?'Revoked – restart ConWatch to stop it':'Approved – restart ConWatch to start it'):(r.error||'Error'));await pollMeta();renderSettings()});
 async function loadStats(){const d=await get('/api/stats'),st=d.storage,box=$('#statBox');if(!box)return;const age=t=>t?new Date(t*1000).toLocaleDateString():'never';
- box.innerHTML=`<div class="t">Per-application traffic (ETW): <b>${d.etw?'active':'unavailable'}</b>${d.etw?'':'<small>'+esc(d.etw_error||'needs administrator rights')+'</small>'}<br>History: <b>${fmtB(st.db_bytes)}</b> on disk · ${st.minute_rows.toLocaleString()} minutes · ${st.traffic_rows.toLocaleString()} seconds (24 h) · ${st.flow_rows.toLocaleString()} flows · ${st.alert_rows.toLocaleString()} alerts<br>Oldest data: ${age(st.oldest_ts)} · Country database: ${d.geo_updated?age(d.geo_updated):'not installed'} · Modules: ${d.modules}<small>Whole-computer totals come from network interfaces (VPN included); per-application and host data come from ETW flows and can differ.</small></div>`}
+ box.innerHTML=`<div class="t">Per-application traffic (ETW): <b>${d.etw?'active':'unavailable'}</b>${d.etw?'':'<small>'+esc(d.etw_error||'needs administrator rights')+'</small>'}<br>History: <b>${fmtB(st.db_bytes)}</b> on disk · ${st.minute_rows.toLocaleString()} minutes · ${st.traffic_rows.toLocaleString()} seconds (24 h) · ${st.flow_rows.toLocaleString()} flows · ${st.alert_rows.toLocaleString()} alerts<br>Oldest data: ${age(st.oldest_ts)} · Country database: ${d.geo_updated?age(d.geo_updated):'not installed'} · Modules: ${d.modules}${d.db_errors?`<br><b style="color:var(--bad)">Database write problems: ${d.db_errors} (${d.db_dropped} samples lost). Last: ${esc(d.db_last_error)}</b>`:''}<small>Whole-computer totals come from network interfaces (VPN included); per-application and host data come from ETW flows and can differ.</small></div>`}
 async function saveSet(patch){const r=await post('/api/settings',{...S.meta.settings,...patch});toast(r.ok?'Saved':(r.error||'Error'));await pollMeta();renderSettings()}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-set]');if(b){const k=b.dataset.set,v=!S.meta.settings[k];
  if(k==='auto_block_new_apps'&&v&&!await confirmBox('New applications are blocked after ConWatch notices their first connection; that first connection may still get through. System components are skipped. Enable?'))return;saveSet({[k]:v})}

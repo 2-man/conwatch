@@ -58,6 +58,8 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
 pub struct LocalIface {
     pub ip: Ipv4Addr,
     pub mac: String,
+    /// Subnet prefix length of the address (24 if unknown).
+    pub prefix: u8,
 }
 
 /// All local IPv4 interfaces (no loopback / link-local / virtual-without-MAC adapters).
@@ -72,7 +74,7 @@ pub fn local_ifaces() -> Vec<LocalIface> {
         for n in data.ip_networks() {
             if let IpAddr::V4(ip) = n.addr {
                 if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                    out.push(LocalIface { ip, mac: mac.clone() });
+                    out.push(LocalIface { ip, mac: mac.clone(), prefix: if (8..=30).contains(&n.prefix) { n.prefix } else { 24 } });
                 }
             }
         }
@@ -80,8 +82,19 @@ pub fn local_ifaces() -> Vec<LocalIface> {
     out
 }
 
-fn same_subnet(a: Ipv4Addr, b: Ipv4Addr) -> bool {
-    a.octets()[..3] == b.octets()[..3]
+fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
+    let mask = u32::MAX << (32 - prefix.clamp(8, 30) as u32);
+    u32::from(a) & mask == u32::from(b) & mask
+}
+
+/// Addresses to probe for one interface: its own subnet, but never more than a /23 (510 hosts)
+/// around the address, so a big corporate network is not flooded.
+pub fn scan_targets(ip: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
+    let p = prefix.clamp(23, 30) as u32;
+    let mask = u32::MAX << (32 - p);
+    let net = u32::from(ip) & mask;
+    let bcast = net | !mask;
+    (net + 1..bcast).map(Ipv4Addr::from).filter(|a| *a != ip).collect()
 }
 
 /// Local interfaces that sit in the same /24 as one of the given device addresses
@@ -90,7 +103,7 @@ pub fn local_devices_for(device_ips: &[String]) -> Vec<(String, String)> {
     let peers: Vec<Ipv4Addr> = device_ips.iter().filter_map(|i| i.parse().ok()).collect();
     local_ifaces()
         .into_iter()
-        .filter(|i| peers.iter().any(|p| *p != i.ip && same_subnet(*p, i.ip)))
+        .filter(|i| peers.iter().any(|p| *p != i.ip && same_subnet(*p, i.ip, i.prefix)))
         .map(|i| (i.ip.to_string(), i.mac))
         .collect()
 }
@@ -103,46 +116,70 @@ fn arp_table() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Ping every address of the local /24 (so that the ARP cache is complete), then read the ARP table.
-/// Blocks for a few seconds; call from a background thread.
+/// Ask every address of the local subnet(s) for its hardware address, then merge with the ARP table.
+/// Windows: native ICMP echo plus the ARP table (no child processes per address), 32 worker threads.
+/// Elsewhere: one `ping` per address. Blocks for a few seconds; call from a background thread.
 pub fn scan() -> Vec<(String, String)> {
-    let mut subnets: Vec<[u8; 3]> = Vec::new();
-    let mut mine: Vec<Ipv4Addr> = Vec::new();
+    let mut targets: Vec<Ipv4Addr> = Vec::new();
+    let mine: Vec<Ipv4Addr> = local_ifaces().iter().map(|i| i.ip).collect();
+    let mut seen_nets: Vec<(u32, u8)> = Vec::new();
     for i in local_ifaces() {
-        if i.ip.is_private() {
-            let o = i.ip.octets();
-            if !subnets.contains(&[o[0], o[1], o[2]]) && subnets.len() < 4 {
-                subnets.push([o[0], o[1], o[2]]);
-            }
-            mine.push(i.ip);
+        if !i.ip.is_private() || seen_nets.len() >= 4 {
+            continue;
         }
+        let key = (u32::from(i.ip) & (u32::MAX << (32 - i.prefix.clamp(23, 30) as u32)), i.prefix.clamp(23, 30));
+        if seen_nets.contains(&key) {
+            continue;
+        }
+        seen_nets.push(key);
+        targets.extend(scan_targets(i.ip, i.prefix).into_iter().filter(|t| !mine.contains(t)));
     }
-    let targets: Vec<Ipv4Addr> = subnets
-        .iter()
-        .flat_map(|s| (1..255u8).map(move |h| Ipv4Addr::new(s[0], s[1], s[2], h)))
-        .filter(|ip| !mine.contains(ip))
-        .collect();
+    let found: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let queue = Arc::new(Mutex::new(targets));
-    let workers: Vec<_> = (0..48)
+    let workers: Vec<_> = (0..32)
         .map(|_| {
-            let queue = queue.clone();
+            let (queue, found) = (queue.clone(), found.clone());
             thread::spawn(move || loop {
                 let Some(ip) = queue.lock().unwrap().pop() else { break };
-                let ip = ip.to_string();
-                let mut c = Command::new("ping");
-                if cfg!(windows) {
-                    c.args(["-n", "1", "-w", "300", &ip]);
-                } else {
-                    c.args(["-c", "1", "-W", "1", &ip]);
+                if let Some(mac) = probe(ip) {
+                    found.lock().unwrap().push((ip.to_string(), mac));
                 }
-                let _ = crate::no_window(&mut c).stdout(std::process::Stdio::null()).status();
             })
         })
         .collect();
     for w in workers {
         let _ = w.join();
     }
-    arp_table()
+    let mut out = found.lock().unwrap().clone();
+    for (ip, mac) in arp_table() {
+        if !out.iter().any(|(i, _)| *i == ip) {
+            out.push((ip, mac));
+        }
+    }
+    out
+}
+
+/// Windows: one native ICMP echo with a 300 ms timeout (no child process). Even if the host drops the echo,
+/// sending to it makes Windows resolve its hardware address, which the ARP table then contains.
+#[cfg(windows)]
+fn probe(ip: Ipv4Addr) -> Option<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho};
+    unsafe {
+        let h = IcmpCreateFile().ok()?;
+        let payload = [0u8; 8];
+        let mut reply = [0u8; 256];
+        let _ = IcmpSendEcho(h, u32::from_ne_bytes(ip.octets()), payload.as_ptr() as *const _, payload.len() as u16, None, reply.as_mut_ptr() as *mut _, reply.len() as u32, 300);
+        let _ = IcmpCloseHandle(h);
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn probe(ip: Ipv4Addr) -> Option<String> {
+    let mut c = Command::new("ping");
+    c.args(["-c", "1", "-W", "1", &ip.to_string()]);
+    let _ = crate::no_window(&mut c).stdout(std::process::Stdio::null()).status();
+    None
 }
 
 #[derive(Default)]
@@ -207,6 +244,16 @@ pub fn default_gateways() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scan_targets_follow_the_prefix_but_are_capped() {
+        let ip: Ipv4Addr = "192.168.5.20".parse().unwrap();
+        assert_eq!(scan_targets(ip, 24).len(), 253);
+        assert_eq!(scan_targets(ip, 28).len(), 13);
+        assert_eq!(scan_targets("10.1.2.3".parse().unwrap(), 8).len(), 509, "a /8 is capped to a /23");
+        assert!(same_subnet("10.0.0.1".parse().unwrap(), "10.0.3.9".parse().unwrap(), 22));
+        assert!(!same_subnet("10.0.0.1".parse().unwrap(), "10.0.4.9".parse().unwrap(), 22));
+    }
+
     #[test]
     fn parses_default_gateways() {
         let out = "Active Routes:\nNetwork Destination        Netmask          Gateway       Interface  Metric\n          0.0.0.0          0.0.0.0    192.168.100.1   192.168.100.19     25\n        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331\n";

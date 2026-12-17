@@ -86,6 +86,9 @@ impl Default for Settings {
     }
 }
 
+pub const MAX_PROFILES: usize = 50;
+pub const MAX_PROFILE_RULES: usize = 2000;
+
 impl Settings {
     /// Clamp/normalize untrusted values.
     pub fn sanitized(mut self) -> Self {
@@ -105,15 +108,25 @@ impl Settings {
         self.muted_sources.truncate(100);
         self.budget_gb = self.budget_gb.min(1_000_000);
         self.budget_day = self.budget_day.clamp(1, 28);
-        self.profiles.retain(|n, _| !n.trim().is_empty() && n.len() <= 40);
-        while self.profiles.len() > 20 {
-            let k = self.profiles.keys().next_back().cloned().unwrap();
-            self.profiles.remove(&k);
-        }
-        for v in self.profiles.values_mut() {
-            v.truncate(500);
-        }
+        // Profiles are never truncated here: a cut profile would later "unblock" the dropped apps.
+        // Size limits are enforced when a profile is saved (`check_profiles`), which rejects instead.
         self
+    }
+
+    /// Reject (never trim) profile sets that are too big or badly named.
+    pub fn check_profiles(&self) -> Result<(), String> {
+        if self.profiles.len() > MAX_PROFILES {
+            return Err(format!("too many profiles (limit {MAX_PROFILES}); delete one first"));
+        }
+        for (n, v) in &self.profiles {
+            if n.trim().is_empty() || n.len() > 40 {
+                return Err("profile name must be 1-40 characters".into());
+            }
+            if v.len() > MAX_PROFILE_RULES {
+                return Err(format!("profile \"{n}\" has {} applications; the limit is {MAX_PROFILE_RULES}", v.len()));
+            }
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Self {
@@ -136,6 +149,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_profiles_are_rejected_not_trimmed() {
+        let mut s = Settings::default();
+        s.profiles.insert("a".into(), (0..MAX_PROFILE_RULES + 1).map(|i| ProfileRule { exe: format!("C:\\x{i}.exe"), inbound: false, outbound: true }).collect());
+        assert!(s.check_profiles().is_err());
+        assert_eq!(s.clone().sanitized().profiles["a"].len(), MAX_PROFILE_RULES + 1, "loading must never cut data");
+        let mut t = Settings::default();
+        for i in 0..=MAX_PROFILES {
+            t.profiles.insert(format!("p{i}"), vec![]);
+        }
+        assert!(t.check_profiles().is_err());
+    }
+
     #[test]
     fn profiles_keep_directions_and_read_legacy_paths() {
         let s: Settings = serde_json::from_str(r#"{"profiles":{"Old":["C:\\a.exe"],"New":[{"exe":"C:\\b.exe","inbound":true,"outbound":false}]}}"#).unwrap();

@@ -32,6 +32,8 @@ pub struct DeviceRow {
     pub last_seen: i64,
 }
 
+/// Per-interface bytes of one timestamp: (ts, [(interface, rx, tx)]).
+pub type IfaceBatch = (i64, Vec<(String, u64, u64)>);
 /// (minute bucket, rx, tx) series and (ip, rx, tx) top hosts of one application.
 pub type AppHistory = (Vec<(i64, u64, u64)>, Vec<(String, u64, u64)>);
 type HostAcc = (u64, u64, std::collections::HashMap<(String, String), u64>);
@@ -71,6 +73,7 @@ pub struct StorageStats {
 }
 
 /// Row of the per-minute flow table (what ETW attributes to a process/remote/port).
+#[derive(Clone)]
 pub struct Flow<'a> {
     pub minute: i64,
     pub app: &'a str,
@@ -163,7 +166,13 @@ impl Storage {
         if ver < 3 {
             db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
             let r = db
-                .execute("INSERT OR IGNORE INTO traffic_min SELECT ts/60*60, SUM(rx), SUM(tx), SUM(ms) FROM traffic GROUP BY ts/60*60", [])
+                .execute(
+                    // A minute that already has an aggregate is only replaced when the per-second data covers
+                    // more time (the old aggregate was incomplete); a larger aggregate means some seconds
+                    // already expired, so it is kept.
+                    "INSERT INTO traffic_min SELECT ts/60*60, SUM(rx), SUM(tx), SUM(ms) FROM traffic GROUP BY ts/60*60 ON CONFLICT(minute) DO UPDATE SET rx=excluded.rx, tx=excluded.tx, ms=excluded.ms WHERE excluded.ms > traffic_min.ms",
+                    [],
+                )
                 .and_then(|_| db.execute_batch("PRAGMA user_version = 3"));
             if let Err(e) = r {
                 let _ = db.execute_batch("ROLLBACK");
@@ -259,6 +268,27 @@ impl Storage {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         Ok((series, hosts))
+    }
+
+    /// Write one sampling tick atomically: flows, events and per-interface bytes in ONE transaction, so a
+    /// failure leaves none of them half-written (and costs one disk sync, not three).
+    pub fn write_batch(&self, flows: &[Flow], events: &[(i64, Event)], ifaces: &[IfaceBatch]) -> Result<(), String> {
+        if flows.is_empty() && events.is_empty() && ifaces.is_empty() {
+            return Ok(());
+        }
+        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        let mut res: Result<(), String> = Ok(());
+        for f in flows {
+            res = res.and_then(|_| self.add_flow(f));
+        }
+        for (ts, e) in events {
+            res = res.and_then(|_| self.record_at(*ts, e));
+        }
+        for (ts, i) in ifaces {
+            res = res.and_then(|_| self.record_ifaces(*ts, i));
+        }
+        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
+        res
     }
 
     /// Persist (timestamp, event) pairs in one transaction.
@@ -496,6 +526,11 @@ impl Storage {
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
+    /// First minute with recorded traffic at or after `since` (0 if none): where real data starts.
+    pub fn first_minute_since(&self, since: i64) -> i64 {
+        self.db.query_row("SELECT COALESCE(MIN(minute),0) FROM traffic_min WHERE minute>=?1/60*60", [since], |r| r.get(0)).unwrap_or(0)
+    }
+
     /// Total (rx, tx) bytes since `since`.
     pub fn usage_since(&self, since: i64) -> Result<(u64, u64), String> {
         self.usage_between(since, now_secs() + 60)
@@ -669,7 +704,11 @@ impl Storage {
         let raw_cut = cut.max(now_secs() - 86400);
         self.db
             .execute_batch(&format!(
-                "DELETE FROM traffic WHERE ts<{raw_cut} AND ts/60*60 IN (SELECT minute FROM traffic_min); DELETE FROM traffic_min WHERE minute<{cut};
+                "DELETE FROM traffic WHERE ts<{raw_cut} AND ts/60*60 IN (
+                     SELECT m.minute FROM traffic_min m JOIN
+                       (SELECT ts/60*60 AS mn, SUM(rx) AS r, SUM(tx) AS t, SUM(ms) AS s FROM traffic WHERE ts<{raw_cut} GROUP BY ts/60*60) g ON g.mn = m.minute
+                     WHERE m.rx >= g.r AND m.tx >= g.t AND m.ms >= g.s);
+                 DELETE FROM traffic_min WHERE minute<{cut};
                  DELETE FROM flows WHERE minute<{cut}; DELETE FROM traffic_iface WHERE minute<{cut}; DELETE FROM alerts WHERE ts<{cut};"
             ))
             .map_err(|e| e.to_string())
@@ -748,6 +787,19 @@ mod tests {
     }
 
     #[test]
+    fn write_batch_is_all_or_nothing() {
+        let s = Storage::open_memory().unwrap();
+        let f = Flow { minute: 60, app: "a.exe", exe: "", ip: "1.1.1.1", port: 443, udp: false, rx: 5, tx: 0, lan: false };
+        s.write_batch(std::slice::from_ref(&f), &[(61, Event::TrafficSample { rx_bytes: 5, tx_bytes: 0, interval_ms: 1000 })], &[(61, vec![("Wi-Fi".into(), 5, 0)])]).unwrap();
+        assert_eq!(s.usage_iface_since("Wi-Fi", 0).unwrap().0, 5);
+        // A failing statement (trigger) rolls the whole tick back, including the flow written before it.
+        s.db.execute_batch("CREATE TRIGGER nope BEFORE INSERT ON traffic_iface BEGIN SELECT RAISE(ABORT, 'rejected'); END;").unwrap();
+        let f2 = Flow { minute: 120, ..f };
+        assert!(s.write_batch(&[f2], &[], &[(121, vec![("VPN".into(), 1, 1)])]).is_err());
+        assert_eq!(s.breakdown_since(100, 15, 100).unwrap().apps.len(), 0, "the flow of the failed tick must be rolled back");
+    }
+
+    #[test]
     fn per_interface_usage_accumulates() {
         let s = Storage::open_memory().unwrap();
         let now = now_secs();
@@ -791,6 +843,40 @@ mod tests {
         .unwrap();
         let r = Storage::init(db);
         assert!(r.is_err(), "start-up must stop instead of continuing without a rollup");
+    }
+
+    #[test]
+    fn incomplete_rollup_is_completed_and_never_shrinks_history() {
+        let db = Db::open_in_memory().unwrap();
+        let old = (now_secs() - 2 * 86400) / 60 * 60;
+        let old2 = old + 120;
+        db.execute_batch(&format!(
+            "CREATE TABLE traffic(ts INTEGER NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
+             INSERT INTO traffic VALUES({old}, 99999999, 0, 1000);
+             INSERT INTO traffic VALUES({old2}, 10, 0, 1000);
+             CREATE TABLE traffic_min(minute INTEGER PRIMARY KEY, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
+             INSERT INTO traffic_min VALUES({old}, 10, 0, 500);
+             INSERT INTO traffic_min VALUES({old2}, 5000, 0, 60000);"
+        ))
+        .unwrap();
+        let s = Storage::init(db).unwrap();
+        s.prune(90).unwrap();
+        let get = |m: i64| -> (i64, i64) { s.db.query_row("SELECT rx, ms FROM traffic_min WHERE minute=?", [m], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        assert_eq!(get(old), (99999999, 1000), "incomplete aggregate must be rebuilt from the source");
+        assert_eq!(get(old2), (5000, 60000), "a bigger aggregate (some seconds already expired) must be kept");
+        let raw: i64 = s.db.query_row("SELECT COUNT(*) FROM traffic", [], |r| r.get(0)).unwrap();
+        assert_eq!(raw, 0, "covered raw rows are pruned");
+    }
+
+    #[test]
+    fn prune_keeps_raw_rows_that_the_rollup_does_not_cover() {
+        let s = Storage::open_memory().unwrap();
+        let old = (now_secs() - 3 * 86400) / 60 * 60;
+        s.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![old, 100, 0, 1000]).unwrap();
+        s.db.execute("INSERT INTO traffic_min VALUES(?,?,?,?)", params![old, 10, 0, 500]).unwrap();
+        s.prune(90).unwrap();
+        let n: i64 = s.db.query_row("SELECT COUNT(*) FROM traffic", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "an aggregate smaller than its source must not allow deleting the source");
     }
 
     #[test]
