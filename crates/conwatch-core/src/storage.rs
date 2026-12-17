@@ -40,6 +40,17 @@ pub struct HostUsage {
     pub top_app: String,
 }
 
+/// Everything the Breakdown view needs, computed from one pass over `flows`.
+#[derive(Debug, Default)]
+pub struct Breakdown {
+    pub apps: Vec<(String, u64, u64)>,
+    pub hosts: Vec<HostUsage>,
+    /// (port, udp, rx, tx), WAN only.
+    pub ports: Vec<(u16, bool, u64, u64)>,
+    /// Local-network (rx, tx).
+    pub lan: (u64, u64),
+}
+
 /// Row of the per-minute flow table (what ETW attributes to a process/remote/port).
 pub struct Flow<'a> {
     pub minute: i64,
@@ -65,6 +76,7 @@ impl Storage {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS traffic(ts INTEGER NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS traffic_ts ON traffic(ts);
+             CREATE TABLE IF NOT EXISTS traffic_min(minute INTEGER PRIMARY KEY, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS flows(
                  minute INTEGER NOT NULL, app TEXT NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL, udp INTEGER NOT NULL,
                  rx INTEGER NOT NULL, tx INTEGER NOT NULL, lan INTEGER NOT NULL,
@@ -78,6 +90,14 @@ impl Storage {
         .map_err(|e| e.to_string())?;
         // Migration: alerts.read (ignore the error if the column already exists).
         let _ = db.execute("ALTER TABLE alerts ADD COLUMN read INTEGER NOT NULL DEFAULT 0", []);
+        // Migration: build the per-minute rollup from existing per-second history (once).
+        let empty: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM traffic_min)", [], |r| r.get(0)).unwrap_or(false);
+        if empty {
+            let _ = db.execute(
+                "INSERT OR IGNORE INTO traffic_min SELECT ts/60*60, SUM(rx), SUM(tx), SUM(ms) FROM traffic GROUP BY ts/60*60",
+                [],
+            );
+        }
         Ok(Self { db })
     }
 
@@ -85,10 +105,17 @@ impl Storage {
     pub fn record(&self, ev: &Event) -> Result<(), String> {
         let ts = now_secs();
         match ev {
-            Event::TrafficSample { rx_bytes, tx_bytes, interval_ms } => self.db.execute(
-                "INSERT INTO traffic VALUES(?,?,?,?)",
-                params![ts, *rx_bytes as i64, *tx_bytes as i64, *interval_ms as i64],
-            ),
+            Event::TrafficSample { rx_bytes, tx_bytes, interval_ms } => {
+                let (rx, tx, ms) = (*rx_bytes as i64, *tx_bytes as i64, *interval_ms as i64);
+                self.db
+                    .execute(
+                        "INSERT INTO traffic_min VALUES(?1/60*60, ?2, ?3, ?4)
+                         ON CONFLICT(minute) DO UPDATE SET rx = rx + ?2, tx = tx + ?3, ms = ms + ?4",
+                        params![ts, rx, tx, ms],
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![ts, rx, tx, ms])
+            }
             Event::Alert(a) => self.db.execute(
                 "INSERT INTO alerts(ts, level, source, message) VALUES(?,?,?,?)",
                 params![ts, format!("{:?}", a.level).to_lowercase(), a.source, a.message],
@@ -97,6 +124,17 @@ impl Storage {
         }
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+
+    /// Persist many events in one transaction (one disk sync per tick instead of one per event).
+    pub fn record_all(&self, evs: &[Event]) -> Result<(), String> {
+        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        let mut res = Ok(());
+        for e in evs {
+            res = res.and(self.record(e));
+        }
+        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
+        res
     }
 
     // ---- known applications -------------------------------------------------
@@ -159,6 +197,60 @@ impl Storage {
         res
     }
 
+    /// One scan of `flows` since `since` -> apps (top `app_limit`), hosts (top `host_limit`, WAN),
+    /// ports and LAN totals. Ties are broken by name so results are deterministic.
+    pub fn breakdown_since(&self, since: i64, app_limit: usize, host_limit: usize) -> Result<Breakdown, String> {
+        use std::collections::HashMap;
+        let mut st = self
+            .db
+            .prepare("SELECT app, ip, port, udp, lan, SUM(rx), SUM(tx) FROM flows WHERE minute >= ? GROUP BY app, ip, port, udp, lan")
+            .map_err(|e| e.to_string())?;
+        let mut rows = st.query([since]).map_err(|e| e.to_string())?;
+        let mut apps: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut hosts: HashMap<String, (u64, u64, HashMap<String, u64>)> = HashMap::new();
+        let mut ports: HashMap<(u16, bool), (u64, u64)> = HashMap::new();
+        let mut lan = (0u64, 0u64);
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let (app, ip): (String, String) = (r.get(0).map_err(|e| e.to_string())?, r.get(1).map_err(|e| e.to_string())?);
+            let port = r.get::<_, i64>(2).map_err(|e| e.to_string())? as u16;
+            let udp = r.get::<_, i64>(3).map_err(|e| e.to_string())? != 0;
+            let is_lan = r.get::<_, i64>(4).map_err(|e| e.to_string())? != 0;
+            let rx = r.get::<_, i64>(5).map_err(|e| e.to_string())? as u64;
+            let tx = r.get::<_, i64>(6).map_err(|e| e.to_string())? as u64;
+            if is_lan {
+                lan.0 += rx;
+                lan.1 += tx;
+                continue;
+            }
+            let a = apps.entry(app.clone()).or_default();
+            a.0 += rx;
+            a.1 += tx;
+            let h = hosts.entry(ip).or_default();
+            h.0 += rx;
+            h.1 += tx;
+            *h.2.entry(app).or_default() += rx + tx;
+            let p = ports.entry((port, udp)).or_default();
+            p.0 += rx;
+            p.1 += tx;
+        }
+        let mut apps: Vec<_> = apps.into_iter().map(|(a, (r, t))| (a, r, t)).collect();
+        apps.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+        apps.truncate(app_limit);
+        let mut hosts: Vec<HostUsage> = hosts
+            .into_iter()
+            .map(|(ip, (rx, tx, by_app))| {
+                let top_app = by_app.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(a, _)| a).unwrap_or_default();
+                HostUsage { ip, rx, tx, top_app }
+            })
+            .collect();
+        hosts.sort_by(|a, b| (b.rx + b.tx).cmp(&(a.rx + a.tx)).then_with(|| a.ip.cmp(&b.ip)));
+        hosts.truncate(host_limit);
+        let mut ports: Vec<_> = ports.into_iter().map(|((p, u), (r, t))| (p, u, r, t)).collect();
+        ports.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
+        ports.truncate(200);
+        Ok(Breakdown { apps, hosts, ports, lan })
+    }
+
     /// Top applications by total bytes since `since`: (app, rx, tx).
     pub fn app_usage_since(&self, since: i64, limit: usize) -> Result<Vec<(String, u64, u64)>, String> {
         let mut st = self
@@ -176,10 +268,12 @@ impl Storage {
         let mut st = self
             .db
             .prepare(
-                "SELECT ip, SUM(rx), SUM(tx),
-                        (SELECT app FROM flows f2 WHERE f2.ip = flows.ip AND f2.minute >= ?1 GROUP BY app ORDER BY SUM(rx+tx) DESC LIMIT 1)
-                 FROM flows WHERE minute >= ?1 AND lan = 0
-                 GROUP BY ip ORDER BY SUM(rx)+SUM(tx) DESC LIMIT ?2",
+                "WITH x AS (SELECT ip, app, SUM(rx) r, SUM(tx) t FROM flows WHERE minute >= ?1 AND lan = 0 GROUP BY ip, app),
+                      y AS (SELECT ip, app,
+                                   ROW_NUMBER() OVER (PARTITION BY ip ORDER BY r + t DESC, app) rn,
+                                   SUM(r) OVER (PARTITION BY ip) sr, SUM(t) OVER (PARTITION BY ip) st
+                            FROM x)
+                 SELECT ip, sr, st, app FROM y WHERE rn = 1 ORDER BY sr + st DESC, ip LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = st
@@ -219,12 +313,17 @@ impl Storage {
     /// (bucket_ts, rx_bytes_per_sec, tx_bytes_per_sec) averaged per bucket, oldest first.
     pub fn traffic_buckets(&self, since: i64, bucket_secs: i64) -> Result<Vec<(i64, u64, u64)>, String> {
         let b = bucket_secs.max(1);
+        // Buckets of a minute or more come from the per-minute rollup (small, fast, kept longer).
+        let sql = if b >= 60 {
+            "SELECT (minute/?1)*?1, SUM(rx)*1000.0/SUM(ms), SUM(tx)*1000.0/SUM(ms)
+             FROM traffic_min WHERE minute>=?2 AND ms>0 GROUP BY (minute/?1) ORDER BY 1"
+        } else {
+            "SELECT (ts/?1)*?1, SUM(rx)*1000.0/SUM(ms), SUM(tx)*1000.0/SUM(ms)
+             FROM traffic WHERE ts>=?2 GROUP BY (ts/?1) ORDER BY 1"
+        };
         let mut st = self
             .db
-            .prepare(
-                "SELECT (ts/?1)*?1, SUM(rx)*1000.0/SUM(ms), SUM(tx)*1000.0/SUM(ms)
-                 FROM traffic WHERE ts>=?2 GROUP BY (ts/?1) ORDER BY 1",
-            )
+            .prepare(sql)
             .map_err(|e| e.to_string())?;
         let rows = st
             .query_map(params![b, since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)? as u64, r.get::<_, f64>(2)? as u64)))
@@ -234,8 +333,14 @@ impl Storage {
 
     /// Total (rx, tx) bytes since `since`.
     pub fn usage_since(&self, since: i64) -> Result<(u64, u64), String> {
+        // Exact per-second data while it exists (last 24 h); the rollup for longer spans.
+        let sql = if now_secs() - since >= 3600 {
+            "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic_min WHERE minute>=?"
+        } else {
+            "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic WHERE ts>=?"
+        };
         self.db
-            .query_row("SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic WHERE ts>=?", [since], |r| {
+            .query_row(sql, [since], |r| {
                 Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
             })
             .map_err(|e| e.to_string())
@@ -306,11 +411,16 @@ impl Storage {
 
     // ---- retention ----------------------------------------------------------
 
-    /// Delete history older than `days` (flows are kept at most 90 days).
+    /// Delete history older than `days`: per-second samples after 24 h, minute rollups, flows and alerts after `days`.
     pub fn prune(&self, days: i64) -> Result<(), String> {
         let cut = now_secs() - days * 86400;
+        // Per-second samples are only needed for the last 24 hours.
+        let raw_cut = cut.max(now_secs() - 86400);
         self.db
-            .execute_batch(&format!("DELETE FROM traffic WHERE ts<{cut}; DELETE FROM flows WHERE minute<{cut};"))
+            .execute_batch(&format!(
+                "DELETE FROM traffic WHERE ts<{raw_cut}; DELETE FROM traffic_min WHERE minute<{cut};
+                 DELETE FROM flows WHERE minute<{cut}; DELETE FROM alerts WHERE ts<{cut};"
+            ))
             .map_err(|e| e.to_string())
     }
 }
@@ -336,6 +446,42 @@ mod tests {
         assert_eq!(s.unread_alerts(), 2);
         s.mark_alerts_read().unwrap();
         assert_eq!(s.unread_alerts(), 0);
+    }
+
+    #[test]
+    fn breakdown_matches_individual_queries() {
+        let s = Storage::open_memory().unwrap();
+        s.add_flow(&flow(60, "a.exe", "1.1.1.1", 443, 100, 10, false)).unwrap();
+        s.add_flow(&flow(60, "b.exe", "1.1.1.1", 443, 300, 10, false)).unwrap();
+        s.add_flow(&flow(120, "a.exe", "2.2.2.2", 80, 50, 50, false)).unwrap();
+        s.add_flow(&flow(60, "c.exe", "192.168.1.5", 445, 999, 999, true)).unwrap();
+        let b = s.breakdown_since(0, 15, 3000).unwrap();
+        assert_eq!(b.apps, s.app_usage_since(0, 15).unwrap());
+        assert_eq!(b.hosts, s.host_usage_since(0, 3000).unwrap());
+        assert_eq!(b.ports, s.port_usage_since(0).unwrap());
+        assert_eq!(b.lan, (999, 999));
+        assert_eq!(b.hosts[0].top_app, "b.exe");
+    }
+
+    #[test]
+    fn minute_rollup_matches_raw_and_survives_prune() {
+        let s = Storage::open_memory().unwrap();
+        for _ in 0..5 {
+            s.record(&Event::TrafficSample { rx_bytes: 1000, tx_bytes: 500, interval_ms: 1000 }).unwrap();
+        }
+        let raw = s.traffic_buckets(0, 1).unwrap().iter().map(|b| b.1).max().unwrap();
+        let roll = s.traffic_buckets(0, 60).unwrap();
+        assert_eq!(raw, 1000);
+        assert_eq!(roll.len(), 1);
+        assert_eq!(roll[0].1, 1000); // 5000 B / 5000 ms
+        assert_eq!(s.usage_since(0).unwrap(), (5000, 2500));
+        // Backdated rows: rollup keeps them after the per-second rows are pruned.
+        s.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![now_secs() - 3 * 86400, 10, 10, 1000]).unwrap();
+        s.db.execute("INSERT INTO traffic_min VALUES(?,?,?,?)", params![(now_secs() - 3 * 86400) / 60 * 60, 10, 10, 1000]).unwrap();
+        s.prune(30).unwrap();
+        let n: i64 = s.db.query_row("SELECT COUNT(*) FROM traffic", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(s.usage_since(now_secs() - 5 * 86400).unwrap().0, 5010);
     }
 
     #[test]

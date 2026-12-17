@@ -9,7 +9,7 @@ pub struct SystemSample {
     pub cpu: f32,
     pub mem_used: u64,
     pub mem_total: u64,
-    /// Bytes during the last sampling interval.
+    /// Bytes per second, normalised by the real time since the previous sample.
     pub disk_read: u64,
     pub disk_write: u64,
 }
@@ -17,6 +17,7 @@ pub struct SystemSample {
 pub struct SystemSampler {
     sys: System,
     disks: Disks,
+    last: std::time::Instant,
 }
 
 impl Default for SystemSampler {
@@ -31,14 +32,17 @@ impl SystemSampler {
         sys.refresh_cpu_usage();
         let mut disks = Disks::new_with_refreshed_list();
         disks.refresh_specifics(true, DiskRefreshKind::nothing().with_io_usage());
-        Self { sys, disks }
+        Self { sys, disks, last: std::time::Instant::now() }
     }
 
     pub fn sample(&mut self, ts: i64) -> SystemSample {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         self.disks.refresh_specifics(true, DiskRefreshKind::nothing().with_io_usage());
-        let (mut r, mut w) = (0, 0);
+        let now = std::time::Instant::now();
+        let ms = (now.duration_since(self.last).as_millis() as u64).max(1);
+        self.last = now;
+        let (mut r, mut w) = (0u64, 0u64);
         for d in self.disks.list() {
             let u = d.usage();
             r += u.read_bytes;
@@ -49,8 +53,8 @@ impl SystemSampler {
             cpu: self.sys.global_cpu_usage(),
             mem_used: self.sys.used_memory(),
             mem_total: self.sys.total_memory(),
-            disk_read: r,
-            disk_write: w,
+            disk_read: r.saturating_mul(1000) / ms,
+            disk_write: w.saturating_mul(1000) / ms,
         }
     }
 }

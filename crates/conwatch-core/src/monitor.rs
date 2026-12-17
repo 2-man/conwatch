@@ -89,6 +89,11 @@ impl ConnectionMonitor {
         Ok(out)
     }
 
+    /// Connections seen by the last `poll` (no extra system calls).
+    pub fn connections(&self) -> Vec<Connection> {
+        self.known.iter().cloned().collect()
+    }
+
     /// Poll once and return events describing what changed since last call.
     /// The first call only primes the state (no events), so existing
     /// connections are not reported as "new".
@@ -100,7 +105,7 @@ impl ConnectionMonitor {
             opened.sort_by(|a, b| a.process.cmp(&b.process));
             for c in opened {
                 let external = c.proto == Proto::Tcp && !c.remote_addr.is_loopback() && !c.remote_addr.is_unspecified();
-                if external && self.seen_apps.insert(c.process.clone()) {
+                if external && self.seen_apps.insert(c.exe.clone().unwrap_or_else(|| c.process.clone())) {
                     events.push(Event::AppFirstSeen {
                         process: c.process.clone(),
                         exe: c.exe.clone(),
@@ -113,7 +118,7 @@ impl ConnectionMonitor {
                 events.push(Event::ConnectionClosed(c.clone()));
             }
         } else {
-            self.seen_apps.extend(now.iter().map(|c| c.process.clone()));
+            self.seen_apps.extend(now.iter().map(|c| c.exe.clone().unwrap_or_else(|| c.process.clone())));
             self.primed = true;
         }
         self.known = now;

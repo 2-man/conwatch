@@ -92,9 +92,39 @@ pub fn start(port: u16) -> Result<String, String> {
         let (state, store) = (state.clone(), store.clone());
         thread::spawn(move || collector(state, store));
     }
+    {
+        // netsh is slow (seconds): keep it off the sampling loop.
+        let state = state.clone();
+        thread::spawn(move || loop {
+            let b = firewall::try_blocked();
+            {
+                let mut s = state.lock().unwrap();
+                match b {
+                    Ok(b) => {
+                        s.blocked = b;
+                        s.fw_error = None;
+                    }
+                    Err(e) => s.fw_error = Some(e),
+                }
+            }
+            thread::sleep(Duration::from_secs(30));
+        });
+    }
     thread::spawn(move || {
+        // One short-lived thread per request (bounded), so a slow report or a download
+        // does not stall every other request.
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for req in server.incoming_requests() {
-            handle(req, &state, &store);
+            if active.load(Ordering::Relaxed) >= 16 {
+                let _ = req.respond(Response::from_string("{\"error\":\"busy\"}").with_status_code(503));
+                continue;
+            }
+            active.fetch_add(1, Ordering::Relaxed);
+            let (state, store, active) = (state.clone(), store.clone(), active.clone());
+            thread::spawn(move || {
+                handle(req, &state, &store);
+                active.fetch_sub(1, Ordering::Relaxed);
+            });
         }
     });
     Ok(format!("http://127.0.0.1:{port}"))
@@ -159,8 +189,12 @@ fn collector(state: Shared, store: Store) {
     let mut sysmon = SystemSampler::new();
     let mut lan_primed = store.lock().unwrap().devices().map(|d| !d.is_empty()).unwrap_or(false);
     let mut tick = 0u64;
+    let mut last_iter = std::time::Instant::now();
     loop {
         thread::sleep(Duration::from_secs(1));
+        // Real elapsed time (monotonic) so rates are bytes per second even when an iteration runs long.
+        let dt = last_iter.elapsed().as_secs_f64().max(0.2);
+        last_iter = std::time::Instant::now();
         let mut events = mon.poll().unwrap_or_default();
         // "New application" means never seen before, across restarts.
         {
@@ -240,12 +274,13 @@ fn collector(state: Shared, store: Store) {
                 .map(|(a, ip, p, u, rx, tx, lan)| Flow { minute, app: a, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
                 .collect();
             let _ = store.lock().unwrap().add_flows(&flows);
+            for v in rates.values_mut() {
+                *v = ((v.0 as f64 / dt) as u64, (v.1 as f64 / dt) as u64);
+            }
         }
         {
             let st = store.lock().unwrap();
-            for ev in &all {
-                let _ = st.record(ev);
-            }
+            let _ = st.record_all(&all);
             if tick.is_multiple_of(3600) {
                 let days = state.lock().unwrap().settings.retention_days as i64;
                 let _ = st.prune(days);
@@ -272,30 +307,15 @@ fn collector(state: Shared, store: Store) {
         s.app_rates = rates;
         let pairs: Vec<(String, String)> = if tick % 20 == 5 { s.exe_by_app.iter().map(|(a, e)| (a.clone(), e.clone())).collect() } else { Vec::new() };
 
-        if tick.is_multiple_of(2) {
-            if let Ok(mut c) = mon.snapshot() {
-                c.sort_by_key(|c| c.process.to_lowercase());
-                for c in &c {
-                    if let Some(e) = &c.exe {
-                        s.exe_by_app.insert(c.process.to_lowercase(), e.clone());
-                    }
-                }
-                s.conns = c;
+        // Reuse the table `poll()` just read instead of scanning the system again.
+        let mut c = mon.connections();
+        c.sort_by_key(|c| c.process.to_lowercase());
+        for c in &c {
+            if let Some(e) = &c.exe {
+                s.exe_by_app.insert(c.process.to_lowercase(), e.clone());
             }
         }
-        if tick.is_multiple_of(30) {
-            // netsh is slow; refresh the cached list rarely (and right after changes).
-            drop(s);
-            let b = firewall::try_blocked();
-            s = state.lock().unwrap();
-            match b {
-                Ok(b) => {
-                    s.blocked = b;
-                    s.fw_error = None;
-                }
-                Err(e) => s.fw_error = Some(e),
-            }
-        }
+        s.conns = c;
         drop(s);
         let _ = store.lock().unwrap().set_exes(&pairs);
         tick += 1;
@@ -526,10 +546,11 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
         }
         (Method::Get, "/api/breakdown") => {
             let since = (now_secs() - range) / 60 * 60;
-            let st = store.lock().unwrap();
+            // Database reads first (store lock only), then the in-memory work (state lock only).
+            let bd = store.lock().unwrap().breakdown_since(since, 15, 3000).unwrap_or_default();
+            let (apps_raw, all_hosts, ports, lan) = (bd.apps, bd.hosts, bd.ports, bd.lan);
             let s = state.lock().unwrap();
-            let apps: Vec<Value> = st.app_usage_since(since, 15).unwrap_or_default().into_iter().map(|(a, r, x)| json!({"name": a, "rx": r, "tx": x})).collect();
-            let all_hosts = st.host_usage_since(since, 3000).unwrap_or_default();
+            let apps: Vec<Value> = apps_raw.into_iter().map(|(a, r, x)| json!({"name": a, "rx": r, "tx": x})).collect();
             let mut countries: HashMap<String, (u64, u64)> = HashMap::new();
             let mut country_apps: HashMap<String, HashMap<String, u64>> = HashMap::new();
             let mut hosts = Vec::new();
@@ -548,7 +569,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 }
             }
             let mut types: HashMap<&'static str, (u64, u64)> = HashMap::new();
-            for (port, udp, rx, tx) in st.port_usage_since(since).unwrap_or_default() {
+            for (port, udp, rx, tx) in ports {
                 let e = types.entry(service_name(port, udp)).or_insert((0, 0));
                 e.0 += rx;
                 e.1 += tx;
@@ -557,7 +578,6 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             types.sort_by_key(|(n, (r, x))| (*n == "Other", std::cmp::Reverse(r + x)));
             let mut countries: Vec<_> = countries.into_iter().collect();
             countries.sort_by_key(|(_, (r, x))| std::cmp::Reverse(r + x));
-            let (lan, _) = st.lan_wan_since(since).unwrap_or(((0, 0), (0, 0)));
             json_resp(
                 json!({
                     "apps": apps, "hosts": hosts,
