@@ -18,7 +18,7 @@ pub struct FlowKey {
 
 /// Accumulates (rx, tx) bytes per flow until drained.
 #[derive(Clone, Default)]
-pub struct ProcCounters(Arc<Mutex<HashMap<FlowKey, (u64, u64)>>>);
+pub struct ProcCounters(Arc<Mutex<HashMap<FlowKey, (u64, u64)>>>, Arc<Mutex<HashMap<u32, String>>>);
 
 impl ProcCounters {
     pub fn add(&self, key: FlowKey, rx: u64, tx: u64) {
@@ -30,6 +30,21 @@ impl ProcCounters {
         let e = m.entry(key).or_insert((0, 0));
         e.0 += rx;
         e.1 += tx;
+    }
+
+    /// Remember the executable of a process the moment it starts (so even a process that exits
+    /// before the next poll can still be named).
+    pub fn set_image(&self, pid: u32, path: String) {
+        let mut m = self.1.lock().unwrap();
+        if m.len() > 50_000 {
+            m.clear();
+        }
+        m.insert(pid, path);
+    }
+
+    /// Executable path recorded at process start, if known.
+    pub fn image_of(&self, pid: u32) -> Option<String> {
+        self.1.lock().unwrap().get(&pid).cloned()
     }
 
     /// Take everything accumulated since the last call.
@@ -76,6 +91,7 @@ pub fn start(counters: ProcCounters) -> Result<ProcNetSession, String> {
     use ferrisetw::EventRecord;
 
     cleanup_stale_sessions();
+    let img = counters.clone();
     // Microsoft-Windows-Kernel-Network. Event ids: 10/26 TCP send (v4/v6), 11/27 TCP recv,
     // 42/58 UDP send, 43/59 UDP recv. Verified layout: for TCP events `daddr`/`dport` is always the
     // remote endpoint; for UDP the remote is `daddr` on send and `saddr` on receive.
@@ -104,12 +120,60 @@ pub fn start(counters: ProcCounters) -> Result<ProcNetSession, String> {
             }
         })
         .build();
+    // Microsoft-Windows-Kernel-Process, event 1 = process start (ProcessID, ImageName as an NT path).
+    let dos = dos_devices();
+    let procs = Provider::by_guid("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716")
+        .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
+            if record.event_id() != 1 {
+                return;
+            }
+            let Ok(schema) = locator.event_schema(record) else { return };
+            let parser = Parser::create(record, &schema);
+            let pid: Result<u32, _> = parser.try_parse("ProcessID");
+            let name: Result<String, _> = parser.try_parse("ImageName");
+            if let (Ok(pid), Ok(name)) = (pid, name) {
+                img.set_image(pid, nt_to_dos(&name, &dos));
+            }
+        })
+        .build();
     let trace = UserTrace::new()
         .named(format!("{SESSION_PREFIX}{}", std::process::id()))
         .enable(provider)
+        .enable(procs)
         .start_and_process()
         .map_err(|e| format!("cannot start ETW session (run as Administrator): {e:?}"))?;
     Ok(ProcNetSession { _trace: trace })
+}
+
+/// (NT device prefix, drive letter) pairs, e.g. ("\\Device\\HarddiskVolume3", "C:").
+#[cfg(windows)]
+fn dos_devices() -> Vec<(String, String)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let mut out = Vec::new();
+    for l in 'A'..='Z' {
+        let drive = format!("{l}:");
+        let w: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 512];
+        let n = unsafe { QueryDosDeviceW(PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+        if n > 0 {
+            let first = buf[..n].split(|c| *c == 0).next().unwrap_or(&[]);
+            out.push((String::from_utf16_lossy(first), drive));
+        }
+    }
+    out
+}
+
+/// Turn "\\Device\\HarddiskVolume3\\Windows\\x.exe" into "C:\\Windows\\x.exe" (unchanged if no drive matches).
+pub fn nt_to_dos(path: &str, devices: &[(String, String)]) -> String {
+    for (dev, drive) in devices {
+        if let Some(rest) = path.strip_prefix(dev.as_str()) {
+            if rest.starts_with('\\') {
+                return format!("{drive}{rest}");
+            }
+        }
+    }
+    path.to_string()
 }
 
 #[cfg(not(windows))]
@@ -120,6 +184,13 @@ pub fn start(_counters: ProcCounters) -> Result<ProcNetSession, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nt_paths_become_drive_paths() {
+        let d = vec![("\\Device\\HarddiskVolume3".to_string(), "C:".to_string())];
+        assert_eq!(nt_to_dos("\\Device\\HarddiskVolume3\\Windows\\a.exe", &d), "C:\\Windows\\a.exe");
+        assert_eq!(nt_to_dos("\\Device\\HarddiskVolume30\\a.exe", &d), "\\Device\\HarddiskVolume30\\a.exe");
+    }
+
     #[test]
     fn take_drains() {
         let c = ProcCounters::default();

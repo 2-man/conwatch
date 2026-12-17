@@ -69,8 +69,12 @@ Apache License 2.0 – zob. [LICENSE](LICENSE). ConWatch nie jest powiązany z G
 - **Profile zapory**: zapisz zestaw zablokowanych aplikacji (np. Dom, Hotspot) i przełączaj go z podglądem zmian (Settings).
 - **Nazwy własne urządzeń** w zakładce Network, **eksport CSV** (aplikacje, hosty, porty), tryb oszczędny, wyłączenie reverse DNS.
 - **Przejrzystość pomiarów** (Settings → What ConWatch measures): stan ETW, rozmiar historii, data bazy krajów.
-- Moduły ładowane są tylko z `%LOCALAPPDATA%\ConWatch\modules` (lub katalogu z `CONWATCH_MODULES_DIR`).
+- Moduły ładowane są tylko z `%LOCALAPPDATA%\ConWatch\modules` (lub katalogu z `CONWATCH_MODULES_DIR`) i **startują dopiero po Twoim zatwierdzeniu** (Settings → Modules, odcisk SHA-256 plików).
 - Budowanie z eksperymentalnym backendem WFP: `cargo build --release --features wfp` (testowane w CI jako osobny wariant).
 - **Powiadomienia Windows** o alertach (ostrzeżenia i krytyczne), wyciszanie wybranych źródeł alertów, przycisk „Block this app” przy alercie o nowej aplikacji, alert o zmianie pliku znanej aplikacji.
 - **Zaznaczanie fragmentu wykresu** (przeciągnij myszą na wykresie): lista aplikacji, hostów i alertów z wybranego okresu.
 - Historia przepływów jest zapisywana per ścieżka pliku EXE (starsze bazy migrują się automatycznie).
+- **Historia aplikacji**: kliknij nazwę w kolumnie Apps – wykres i najczęstsze hosty tej aplikacji (24 h – 1 rok).
+- **GPU** w zakładce System Resources (liczniki Windows, mierzone tylko gdy zakładka jest otwarta).
+- **Budżet per interfejs** (np. bez VPN) z prognozą końca cyklu; luki w danych są rysowane jako kreskowane „brak danych”, nie jako zero.
+- **Tryb zatwierdzania nowych aplikacji**: blokada przy pierwszym połączeniu + przycisk „Allow this app” w alercie. Aplikacje wykrywa też ETW (krótkie połączenia, UDP).

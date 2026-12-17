@@ -227,6 +227,7 @@ canvas.spark{width:80px;height:22px;display:block}
     <div id="sysWrap">
       <div class="syschart"><span class="lab">CPU</span><span class="mx" id="mxCpu"></span><canvas id="cCpu"></canvas></div>
       <div class="syschart"><span class="lab">Memory</span><span class="mx" id="mxMem"></span><canvas id="cMem"></canvas></div>
+      <div class="syschart"><span class="lab">GPU usage</span><span class="mx" id="mxGpu"></span><canvas id="cGpu"></canvas></div>
       <div class="syschart"><span class="lab">Disk transfer rate</span><span class="mx" id="mxDisk"></span><canvas id="cDisk"></canvas></div>
     </div>
     <div id="sysStats"></div>
@@ -234,6 +235,7 @@ canvas.spark{width:80px;height:22px;display:block}
   <!-- SETTINGS -->
   <section class="tab" id="t-settings"><div class="scroll"><div class="sbox" id="setBox"></div></div></section>
 </main>
+<div id="hist" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:60;align-items:center;justify-content:center"><div class="box" style="background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;width:min(720px,92vw);max-height:88vh;overflow:auto"><div style="display:flex;align-items:center;gap:10px"><h3 id="histT" style="margin:0;flex:1"></h3><select class="pill" id="histR"><option value="86400">24 hours</option><option value="604800">7 days</option><option value="2592000" selected>30 days</option><option value="31536000">1 year</option></select><button class="pill" id="histX">Close</button></div><div id="histMeta" class="mut" style="margin:6px 0"></div><canvas id="histC" style="width:100%;height:150px;display:block"></canvas><div id="histH"></div></div></div>
 <div id="modal"><div class="box"><p id="modalMsg"></p><input id="mIn" style="display:none;width:100%;margin:0 0 14px;box-sizing:border-box"><div class="btns"><button class="pill" id="mNo">Cancel</button><button class="pill primary" id="mYes">Continue</button></div></div></div>
 <div id="toast"></div>
 <script>
@@ -315,7 +317,11 @@ const TICKS=[1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,
 // Called when new data arrives: complete buckets only, Gaussian smoothing (keeps the byte totals, rounds off bursts).
 function prepTraffic(){const o=S.ov,step=o.bucket,cur=Math.floor(o.now/step)*step;
  const d=dense(o.series,Math.floor((o.now-o.range)/step)*step-step*8-4,cur-step,step);
- S.sm={step,t:d.map(p=>p[0]+step/2),rx:gaussSmooth(d.map(p=>p[1]),2),tx:gaussSmooth(d.map(p=>p[2]),2)}}
+ // Buckets with no stored sample are missing data (ConWatch was not running, or the PC slept), not zero traffic.
+ const have=new Set(o.series.map(p=>p[0])),gaps=[],minLen=Math.max(5,step*2);let g0=null;
+ for(const p of d){if(!have.has(p[0])){if(g0===null)g0=p[0]}else if(g0!==null){if(p[0]-g0>=minLen)gaps.push([g0,p[0]]);g0=null}}
+ if(g0!==null&&cur-step-g0>=minLen)gaps.push([g0,cur]);
+ S.sm={step,t:d.map(p=>p[0]+step/2),rx:gaussSmooth(d.map(p=>p[1]),2),tx:gaussSmooth(d.map(p=>p[2]),2),gaps}}
 function drawTraffic(){const o=S.ov,m=S.sm;if(!o||!m||!m.t.length||S.tab!=='traffic'||S.view!=='graph')return;const{x,w,h}=setup($('#cv'));
  const padB=26,bottom=h-padB,E=m.t[m.t.length-1];
  // The view edge follows the local clock (a fixed lag behind it), so motion is uniform and independent of when data arrives.
@@ -328,6 +334,7 @@ function drawTraffic(){const o=S.ov,m=S.sm;if(!o||!m||!m.t.length||S.tab!=='traf
  x.strokeStyle=css('--grid');x.lineWidth=1;for(let i=1;i<=3;i++){const y=bottom-(bottom-30)*i/3;x.beginPath();x.moveTo(0,y);x.lineTo(w,y);x.stroke()}
  if(b>a){const dl=[],ul=[];for(let i=a;i<=b;i++){dl.push([X(m.t[i]),Y(m.rx[i])]);ul.push([X(m.t[i]),Y(m.tx[i])])}
   x.save();x.beginPath();x.rect(0,0,w,bottom);x.clip();area(x,dl,bottom,css('--rx'),css('--rx-line'),.9);area(x,ul,bottom,css('--tx'),css('--tx-line'),.95);x.restore()}
+ if(m.gaps&&m.gaps.length){x.save();x.beginPath();x.rect(0,0,w,bottom);x.clip();x.fillStyle=css('--mut');for(const[g0,g1]of m.gaps){const a2=Math.max(0,X(g0)),b2=Math.min(w,X(g1));if(b2<=a2)continue;x.globalAlpha=.08;x.fillRect(a2,0,b2-a2,bottom);x.globalAlpha=.25;for(let px=a2-bottom;px<b2;px+=8){x.beginPath();x.moveTo(Math.max(a2,px),px<a2?bottom-(a2-px):bottom);x.lineTo(Math.min(b2,px+bottom),px+bottom>b2?bottom-(b2-px):0);x.strokeStyle=css('--mut');x.stroke()}x.globalAlpha=1}x.restore()}
  {const sel=S.drag&&S.drag.x1!=null?[S.cvSince+Math.min(S.drag.x0,S.drag.x1)/w*o.range,S.cvSince+Math.max(S.drag.x0,S.drag.x1)/w*o.range]:S.selT?[S.selT.t0,S.selT.t1]:null;
   if(sel){const a1=Math.max(0,X(sel[0])),b1=Math.min(w,X(sel[1]));if(b1>a1){x.fillStyle=css('--acc');x.globalAlpha=.16;x.fillRect(a1,0,b1-a1,bottom);x.globalAlpha=.7;x.fillRect(a1,0,1.5,bottom);x.fillRect(b1-1.5,0,1.5,bottom);x.globalAlpha=1}}}
  // time labels at round clock times so they scroll with the wave
@@ -335,7 +342,7 @@ function drawTraffic(){const o=S.ov,m=S.sm;if(!o||!m||!m.t.length||S.tab!=='traf
  for(let t=Math.ceil(since/stepT)*stepT;t<=e;t+=stepT){const px=X(t);if(px<24||px>w-24)continue;x.fillText(timeLabel(t,stepT>=86400?o.range:Math.min(o.range,stepT<60?900:86400),stepT>=86400),px,h-8);x.strokeStyle=css('--grid');x.beginPath();x.moveTo(px,bottom);x.lineTo(px,bottom+4);x.stroke()}
  if(S.hover!=null&&b>a){const t=since+S.hover/w*o.range;let k=a;for(let i=a;i<=b;i++)if(Math.abs(m.t[i]-t)<Math.abs(m.t[k]-t))k=i;
   x.strokeStyle=css('--mut');x.setLineDash([3,3]);x.beginPath();x.moveTo(X(m.t[k]),0);x.lineTo(X(m.t[k]),bottom);x.stroke();x.setLineDash([]);
-  const tip=$('#tip');tip.style.display='block';tip.innerHTML=`<div class="mut">${esc(timeLabel(m.t[k],o.range))}</div><div class="rx">▼ ${fmtR(m.rx[k])}</div><div class="tx">▲ ${fmtR(m.tx[k])}</div>`;
+  const tip=$('#tip');tip.style.display='block';const inGap=(m.gaps||[]).some(g=>m.t[k]>=g[0]&&m.t[k]<g[1]);tip.innerHTML=inGap?`<div class="mut">${esc(timeLabel(m.t[k],o.range))}</div><div class="mut">No data recorded (ConWatch was not running)</div>`:`<div class="mut">${esc(timeLabel(m.t[k],o.range))}</div><div class="rx">▼ ${fmtR(m.rx[k])}</div><div class="tx">▲ ${fmtR(m.tx[k])}</div>`;
   tip.style.left=Math.min(X(m.t[k])+14,w-150)+'px';tip.style.top='40px'}else $('#tip').style.display='none'}
 $('#graphView').addEventListener('mousemove',e=>{S.hover=e.clientX-$('#graphView').getBoundingClientRect().left});
 $('#graphView').addEventListener('mouseleave',()=>{S.hover=null});
@@ -375,12 +382,16 @@ function renderBreakdown(){const b=S.bd;if(!b||S.tab!=='traffic'||S.view!=='spli
  const noflow=b.flows_available?'':'Needs administrator rights';
  const countries=b.countries.slice(0,15);if(b.local.rx+b.local.tx>0)countries.push({code:null,name:'Local Network',rx:b.local.rx,tx:b.local.tx});
  if(b.geo&&b.unclassified&&b.unclassified.rx+b.unclassified.tx>0)countries.push({code:null,name:'Unknown location',rx:b.unclassified.rx,tx:b.unclassified.tx});
- $('#cols').innerHTML=col('Apps',b.apps,i=>`${avatar(i.name,i.exe)}<span class="nm" title="${esc(i.exe||i.name)}">${esc(i.name)}</span>`,noflow)
+ $('#cols').innerHTML=col('Apps',b.apps,i=>`${avatar(i.name,i.exe)}<a href="#" class="nm" data-hist="${esc(i.name)}" data-histexe="${esc(i.exe||'')}" title="${esc(i.exe||i.name)} — click for the history of this application" style="color:inherit;text-decoration:none">${esc(i.name)}</a>`,noflow)
   +col('Hosts',b.hosts,i=>`${cc(i.country)||avatar(i.app||'?')}<span class="nm" title="${esc(i.name)} — ${esc(i.app)}">${esc(i.name)}</span>`,noflow)
   +col('Traffic Type',b.types,i=>`<span></span><span class="nm">${esc(i.name)}</span>`,noflow)
   +col('Countries',countries,i=>`${cc(i.code)||'<span></span>'}<span class="nm">${esc(i.name||cname(i.code))}</span>`,!b.flows_available?noflow:(b.geo?'No data yet':'Download the country database in Settings'),!b.geo&&b.flows_available?'Download the country database in Settings to see countries':'')}
+// Straight-line forecast for the end of the cycle (needs at least a day of data in the cycle).
+function budgetForecast(b,lim){const now=Date.now()/1000,el=now-b.cycle_start,tot=(b.cycle_end||0)-b.cycle_start;if(!tot||el<86400||b.used<=0)return'';const proj=b.used/el*tot;
+ if(b.used>=lim)return'';const eta=(lim-b.used)/(b.used/el);
+ return proj>lim?` · <span style="color:var(--warn)">at this pace you reach the limit about ${new Date((now+eta)*1000).toLocaleDateString()}</span>`:` · forecast for the cycle end: ${fmtB(proj)}`}
 function renderBudget(b){const el=$('#budget');if(!b||!b.limit_gb){el.style.display='none';return}const lim=b.limit_gb*1e9,pct=Math.min(100,b.used/lim*100),col=pct>=100?'var(--bad)':pct>=80?'var(--warn)':'var(--good)';
- el.style.display='block';el.innerHTML=`<span class="mut">Data budget</span> ${fmtB(b.used)} of ${b.limit_gb} GB (${pct.toFixed(0)}%) · cycle since ${new Date(b.cycle_start*1000).toLocaleDateString()}${S.meta&&S.meta.settings.retention_days<31?'<div class="mut">History is kept for less than a billing cycle, so usage may be undercounted.</div>':''}<div style="height:5px;border-radius:3px;background:var(--line);margin-top:3px"><div style="height:5px;border-radius:3px;width:${pct}%;background:${col}"></div></div>`}
+ el.style.display='block';el.innerHTML=`<span class="mut">Data budget</span> ${fmtB(b.used)} of ${b.limit_gb} GB (${pct.toFixed(0)}%) · cycle since ${new Date(b.cycle_start*1000).toLocaleDateString()}${b.iface?' · '+esc(b.iface):''}${budgetForecast(b,lim)}${S.meta&&S.meta.settings.retention_days<31?'<div class="mut">History is kept for less than a billing cycle, so usage may be undercounted.</div>':''}<div style="height:5px;border-radius:3px;background:var(--line);margin-top:3px"><div style="height:5px;border-radius:3px;width:${pct}%;background:${col}"></div></div>`}
 async function pollTraffic(){const key=S.range+'|'+S.view,every=S.range>=86400?30000:0; /* long ranges change slowly: refresh every 30 s, immediately after a range/view change */
  if(S.ov&&S.trKey===key&&Date.now()-S.trAt<every){drawMini();return}
  S.trKey=key;S.trAt=Date.now();const rng=S.range,seq=S.trSeq=(S.trSeq||0)+1,fresh=()=>seq===S.trSeq&&rng===S.range; /* ignore answers that arrive after the range was changed */
@@ -452,7 +463,7 @@ document.addEventListener('click',async e=>{if(e.target.id==='profSave'){const n
  if(!await confirmBox(`Apply profile "${name}"? These ${pv.changes.length} firewall change(s) will be made:\n${lines}`))return;
  const r=await post('/api/profiles',{action:'apply',name,plan_id:pv.plan_id});
  toast(r.ok?'Profile applied':('Failed'+(r.rolled_back?' (changes rolled back)':r.rolled_back===false?' (rollback incomplete – check the Firewall tab)':'')+': '+(r.errors||[r.error]).join('; ')));pollFw()});
-document.addEventListener('change',e=>{if(e.target.id==='sBud')saveSet({budget_gb:Math.max(0,Math.floor(+e.target.value||0))});if(e.target.id==='sBudDay')saveSet({budget_day:Math.min(28,Math.max(1,Math.floor(+e.target.value||1)))});const s=e.target.closest('[data-sel]');if(s){s.checked?S.sel.add(s.dataset.sel):S.sel.delete(s.dataset.sel);renderFw()}});
+document.addEventListener('change',e=>{if(e.target.id==='sBud')saveSet({budget_gb:Math.max(0,Math.floor(+e.target.value||0))});if(e.target.id==='sBudIf')saveSet({budget_iface:e.target.value});if(e.target.id==='sBudDay')saveSet({budget_day:Math.min(28,Math.max(1,Math.floor(+e.target.value||1)))});const s=e.target.closest('[data-sel]');if(s){s.checked?S.sel.add(s.dataset.sel):S.sel.delete(s.dataset.sel);renderFw()}});
 async function bulk(blocked){let ok=0,skipped=0;const failed=[];
  for(const exe of [...S.sel]){const a=S.fw.apps.find(a=>a.exe===exe);if(!a||(a.protected&&blocked)){skipped++;S.sel.delete(exe);continue}
   let r;try{r=await post('/api/firewall',{exe,dir:'both',blocked})}catch(e){r={error:String(e)}}
@@ -473,11 +484,12 @@ function renderAlerts(){const d=S.al;if(!d)return;const groups=new Map();for(con
   const m=/^(.*) initiated its first network connection(?: to (.*))?$/.exec(a.message)||((o=>o&&[null,o[1]])(/^New application is using the network: (.*)$/.exec(a.message)));
   const when=new Date(a.ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
   const body=m?`${avatar(m[1])} <b>${esc(m[1])}</b> initiated its first network connection${m[2]?' to <b>'+esc(a.host||m[2])+'</b>':''}`:`<b>${esc(a.source)}</b> ${esc(a.message)}`;
-  return `<div class="alert ${a.read?'':'unread'}"><span class="dot"></span><span class="tagnew ${m?'':a.level}">${m?'NEW':a.level==='critical'?'!':a.level==='warning'?'!':'i'}</span><div class="msg"><span class="app">${body}</span><div class="alact">${a.exe?`<a href="#" data-blockexe="${esc(a.exe)}" data-prot="${a.protected?1:0}" title="${esc(a.exe)}">Block this app</a>`:'<span class="mut" title="This alert was recorded without the program path">path unknown</span> '}<a href="#" data-mute="${esc(a.source)}">Mute “${esc(a.source)}”</a></div></div><div class="when"><div class="mut">${m?'First network activity':esc(a.source)}</div>${when}</div></div>`}).join('')}</div>`).join('')||'<div class="empty" style="padding:30px 0;text-align:center">No alerts in this period</div>')+(d.has_more?'<div style="text-align:center;padding:12px"><button class="pill" id="alMore">Load more</button></div>':'')}
+  return `<div class="alert ${a.read?'':'unread'}"><span class="dot"></span><span class="tagnew ${m?'':a.level}">${m?'NEW':a.level==='critical'?'!':a.level==='warning'?'!':'i'}</span><div class="msg"><span class="app">${body}</span><div class="alact">${a.exe&&a.source==='auto-block'?`<a href="#" data-allowexe="${esc(a.exe)}" title="${esc(a.exe)}">Allow this app</a> `:''}${a.exe?`<a href="#" data-blockexe="${esc(a.exe)}" data-prot="${a.protected?1:0}" title="${esc(a.exe)}">Block this app</a>`:'<span class="mut" title="This alert was recorded without the program path">path unknown</span> '}<a href="#" data-mute="${esc(a.source)}">Mute “${esc(a.source)}”</a></div></div><div class="when"><div class="mut">${m?'First network activity':esc(a.source)}</div>${when}</div></div>`}).join('')}</div>`).join('')||'<div class="empty" style="padding:30px 0;text-align:center">No alerts in this period</div>')+(d.has_more?'<div style="text-align:center;padding:12px"><button class="pill" id="alMore">Load more</button></div>':'')}
 async function pollAlerts(more){const key=`filter=${$('#alFilter').value}&range=${$('#alRange').value}&q=${encodeURIComponent($('#alSearch').value)}`,off=more&&S.al&&S.alKey===key?S.al.alerts.length:0,seq=S.alSeq=(S.alSeq||0)+1;
  const d=await get(`/api/alerts?${key}&offset=${off}`);if(seq!==S.alSeq)return;if(off){d.alerts=S.al.alerts.concat(d.alerts)}S.al=d;S.alKey=key;renderAlerts()}
 ['alFilter','alRange'].forEach(i=>$('#'+i).onchange=pollAlerts);$('#alSearch').oninput=()=>{clearTimeout(S.st);S.st=setTimeout(pollAlerts,250)};
-document.addEventListener('click',async e=>{const b=e.target.closest('[data-blockexe]'),m=e.target.closest('[data-mute]'),u=e.target.closest('[data-unmute]');
+document.addEventListener('click',async e=>{const al=e.target.closest('[data-allowexe]');if(al){e.preventDefault();const exe=al.dataset.allowexe;if(!await confirmBox('Allow network access for:\n'+exe+'\nThe ConWatch block rules for this file are removed.'))return;const r=await post('/api/firewall',{exe,dir:'both',blocked:false});toast(r.error?r.error:'Allowed');return}
+ const b=e.target.closest('[data-blockexe]'),m=e.target.closest('[data-mute]'),u=e.target.closest('[data-unmute]');
  if(b){e.preventDefault();const exe=b.dataset.blockexe;if(!await confirmBox((b.dataset.prot==='1'?'WARNING: this is part of Windows or ConWatch. Blocking it can break your system.\n':'')+'Block all network traffic (in and out) of:\n'+exe+'\nThis exact file only.'))return;const r=await post('/api/firewall',{exe,dir:'both',blocked:true});toast(r.error?r.error:'Blocked');return}
  if(m){e.preventDefault();const src=m.dataset.mute;if(!await confirmBox(`Mute alerts from "${src}"? They will no longer be stored or shown. You can undo this in Settings.`))return;await saveSet({muted_sources:[...(S.meta.settings.muted_sources||[]),src]});pollAlerts();return}
  if(u){e.preventDefault();await saveSet({muted_sources:S.meta.settings.muted_sources.filter(x=>x!==u.dataset.unmute)});return}
@@ -499,6 +511,21 @@ $('#autoScan').onclick=async()=>{const s={...S.meta.settings,auto_scan:!S.meta.s
 $('#netSearch').oninput=renderNet;
 document.addEventListener('click',async e=>{const a=e.target.closest('[data-rename]');if(!a)return;e.preventDefault();const mac=a.dataset.rename,cur=(S.net.devices.find(d=>d.mac===mac)||{}).name||'';const n=await askBox('Name for this device (empty removes the name):',cur);if(n===null)return;const r=await post('/api/network/name',{mac,name:n});toast(r.ok?'Saved':(r.error||'Error'));pollNet()});
 
+/* ---------- application history ---------- */
+const H={app:'',exe:''};
+async function loadHist(){const d=await get('/api/app_history?range='+$('#histR').value+'&app='+encodeURIComponent(H.app)+'&exe='+encodeURIComponent(H.exe));if(!d||d.error){$('#histMeta').textContent=(d&&d.error)||'Error';return}
+ $('#histMeta').textContent=`Internet traffic of this application: ▼ ${fmtB(d.total.rx)} · ▲ ${fmtB(d.total.tx)}${d.flows_available?'':' (per-application data needs administrator rights)'}`;
+ const{x,w,h}=setup($('#histC'));const n=Math.floor(d.range/d.bucket),t0=Math.floor((d.now-d.range)/d.bucket)*d.bucket;const m=new Map(d.series.map(r=>[r[0],r]));
+ const rx=[],tx=[];for(let i=0;i<=n;i++){const r=m.get(t0+i*d.bucket);rx.push(r?r[1]:0);tx.push(r?r[2]:0)}
+ const mx=nice(Math.max(1024,...rx.map((v,i)=>v+tx[i]))*1.1),X=i=>i/Math.max(1,n)*w,Y=v=>h-18-(v/mx)*(h-30);
+ x.strokeStyle=css('--grid');x.beginPath();x.moveTo(0,h-17.5);x.lineTo(w,h-17.5);x.stroke();
+ area(x,rx.map((v,i)=>[X(i),Y(v+tx[i])]),h-18,css('--rx'),css('--rx-line'),.9);area(x,tx.map((v,i)=>[X(i),Y(v)]),h-18,css('--tx'),css('--tx-line'),.95);
+ x.fillStyle=css('--mut');x.font='11px Segoe UI, system-ui';x.textAlign='left';x.fillText(fmtB(mx)+' / bucket',4,12);x.fillText(timeLabel(t0,d.range,d.range>=172800),4,h-3);x.textAlign='right';x.fillText(timeLabel(d.now,d.range,d.range>=172800),w-4,h-3);
+ const mh=Math.max(1,...d.hosts.map(r=>r.rx+r.tx));
+ $('#histH').innerHTML='<h3 style="margin:12px 0 4px">Top hosts</h3>'+(d.hosts.length?d.hosts.map(r=>`<div class="row">${cc(r.country)||avatar(H.app||'?')}<span class="nm" title="${esc(r.ip)}">${esc(r.name)}</span><span class="nowrap mut">${fmtB(r.rx+r.tx)}</span></div>`).join(''):'<div class="empty">No internet traffic recorded for this period</div>')}
+document.addEventListener('click',e=>{const a=e.target.closest('[data-hist]');if(!a)return;e.preventDefault();H.app=a.dataset.hist;H.exe=a.dataset.histexe;$('#histT').textContent=H.app+(H.exe?'':' (path unknown)');$('#hist').style.display='flex';loadHist()});
+$('#histR').onchange=loadHist;$('#histX').onclick=()=>{$('#hist').style.display='none'};$('#hist').addEventListener('click',e=>{if(e.target.id==='hist')$('#hist').style.display='none'});
+
 /* ---------- system ---------- */
 function lineChart(id,vals,max,col){const{x,w,h}=setup($(id));vals=gaussSmooth(vals,1.5);const n=vals.length;if(n<2)return;const X=i=>i/(n-1)*w,Y=v=>h-6-(v/max)*(h-26);
  x.strokeStyle=css('--grid');x.beginPath();x.moveTo(0,h-.5);x.lineTo(w,h-.5);x.stroke();
@@ -506,8 +533,9 @@ function lineChart(id,vals,max,col){const{x,w,h}=setup($(id));vals=gaussSmooth(v
 function renderSys(){const d=S.sys;if(!d||S.tab!=='system')return;const s=d.samples;if(!s.length)return;const l=s[s.length-1];
  const cpu=s.map(v=>v[1]),mem=s.map(v=>v[2]/v[3]*100),dsk=s.map(v=>v[4]+v[5]);const mc=nice(Math.max(10,...cpu)*1.2),mm=nice(Math.max(10,...mem)*1.2),md=nice(Math.max(1024*1024,...dsk)*1.2);
  $('#mxCpu').textContent=mc+'%';$('#mxMem').textContent=mm+'%';$('#mxDisk').textContent=fmtR(md);
+ const gpu=s.map(v=>v[6]);const hasGpu=gpu.some(v=>v>=0);$('#mxGpu').textContent=hasGpu?'100%':'measuring…';if(hasGpu)lineChart('#cGpu',gpu.map(v=>Math.max(0,v)),100,css('--acc'));
  lineChart('#cCpu',cpu,mc,css('--acc'));lineChart('#cMem',mem,mm,css('--acc'));lineChart('#cDisk',dsk,md,css('--acc'));
- $('#sysStats').innerHTML=[[l[1].toFixed(0)+' %','CPU Usage'],[fmtB(l[2]),'Memory Usage'],[fmtR(l[4]),'Disk Read'],[fmtR(l[5]),'Disk Write']].map(([a,b])=>`<div><b>${a}</b><span>${b}</span></div>`).join('')}
+ $('#sysStats').innerHTML=[[l[1].toFixed(0)+' %','CPU Usage'],[fmtB(l[2]),'Memory Usage'],[l[6]>=0?l[6].toFixed(0)+' %':'…','GPU Usage'],[fmtR(l[4]),'Disk Read'],[fmtR(l[5]),'Disk Write']].map(([a,b])=>`<div><b>${a}</b><span>${b}</span></div>`).join('')}
 async function pollSys(){S.sys=await get('/api/system?range=300');renderSys()}
 
 /* ---------- settings ---------- */
@@ -523,17 +551,23 @@ function renderSettings(){const m=S.meta;if(!m)return;const s=m.settings;
  <div class="card"><h3>Notifications</h3><div class="set"><div class="t">Windows notifications<small>For warning and critical alerts (shown as “Windows PowerShell”)</small></div>${sw('notify',s.notify)} <button class="pill" id="notifyTest">Test</button></div>
   <div class="set"><div class="t">Muted alert sources<small>${(s.muted_sources||[]).length?'':'None. Use “Mute” under an alert on the Alerts tab.'}</small>${(s.muted_sources||[]).map(n=>`<span class="tagm">${esc(n)} <a href="#" data-unmute="${esc(n)}" title="Unmute">✕</a></span>`).join('')}</div></div></div>
  <div class="card"><h3>Data budget</h3><div class="set"><div class="t">Monthly limit<small>0 = off. You get alerts at 80% and 100%. Cycles start at 00:00 UTC.</small></div><input type="number" id="sBud" min="0" value="${s.budget_gb}" style="width:90px"> GB</div>
+  <div class="set"><div class="t">Count interface<small>Only this network adapter counts towards the limit (e.g. exclude a VPN or a wired line).</small></div><select class="pill" id="sBudIf"><option value="">All interfaces</option></select></div>
   <div class="set"><div class="t">Cycle starts on day</div><input type="number" id="sBudDay" min="1" max="28" value="${s.budget_day}" style="width:90px"></div></div>
  <div class="card"><h3>Performance and privacy</h3><div class="set"><div class="t">Power-saving mode<small>Slower chart animation and refresh</small></div>${sw('power_save',s.power_save)}</div>
   <div class="set"><div class="t">Resolve host names (reverse DNS)<small>Off = IP addresses only, no DNS requests</small></div>${sw('reverse_dns',s.reverse_dns)}</div></div>
- <div class="card"><h3>Firewall</h3><div class="set"><div class="t">Block new applications automatically<small>System components and ConWatch are never blocked. Needs administrator rights.</small></div>${sw('auto_block_new_apps',s.auto_block_new_apps)}</div></div>
+ <div class="card"><h3>Firewall</h3><div class="set"><div class="t">Approve new applications (block on first connection)<small>The app is blocked as soon as ConWatch sees its first connection, and you get an alert with “Allow this app”. System components and ConWatch are never blocked. Needs administrator rights.</small></div>${sw('auto_block_new_apps',s.auto_block_new_apps)}</div></div>
  <div class="card"><h3>Network</h3><div class="set"><div class="t">Scan the local network every 5 minutes<small>Sends a ping to every address of your subnet</small></div>${sw('auto_scan',s.auto_scan)}</div></div>
  <div class="card"><h3>Firewall profiles</h3><div class="set"><div class="t">Save the current set of blocked applications as a profile (e.g. Home, Public Wi-Fi, Hotspot), then switch with a preview of the changes.</div><button class="pill" id="profSave">Save current…</button></div>
   ${Object.keys(s.profiles||{}).map(n=>`<div class="set"><div class="t">${esc(n)}<small>${s.profiles[n].length} app(s) with a ConWatch rule</small></div><span><button class="pill" data-prof="apply" data-n="${esc(n)}">Apply…</button> <button class="pill" data-prof="delete" data-n="${esc(n)}">Delete</button></span></div>`).join('')}</div>
  <div class="card"><h3>What ConWatch measures</h3><div id="statBox" class="set"><div class="t mut">Loading…</div></div></div>
- <div class="card"><h3>Modules</h3><div class="set"><div class="t">${m.modules.map(n=>`<span class="tagm">${esc(n)}</span>`).join('')}${m.module_errors.map(e=>`<div style="color:var(--bad)">${esc(e)}</div>`).join('')}<small>Write your own: docs/MODULES.md</small></div></div></div>
+ <div class="card"><h3>Modules</h3><div class="set"><div class="t">${m.modules.map(n=>`<span class="tagm">${esc(n)}</span>`).join('')}${m.module_errors.map(e=>`<div style="color:var(--bad)">${esc(e)}</div>`).join('')}<small>Write your own: docs/MODULES.md. A module is a program that runs with your rights, so it starts only after you approve this exact version.</small></div></div><div id="modBox"></div></div>
  <div class="card"><h3>About</h3><div class="set"><div class="t">ConWatch ${esc(m.version)}<small>Open source, Apache-2.0 · github.com/2-man/conwatch</small></div></div></div>`;
- $('#sTheme').value=s.theme;loadStats()}
+ $('#sTheme').value=s.theme;get('/api/ifaces').then(d=>{const sel=$('#sBudIf');if(!sel)return;const cur=s.budget_iface||'';const names=new Set(d.interfaces.map(i=>i.name));if(cur&&!names.has(cur))d.interfaces.push({name:cur,bytes:0});sel.innerHTML='<option value="">All interfaces</option>'+d.interfaces.map(i=>`<option value="${esc(i.name)}">${esc(i.name)}${i.bytes?' ('+fmtB(i.bytes)+')':''}</option>`).join('');sel.value=cur});loadModules();loadStats()}
+function loadModules(){const m=S.meta,box=$('#modBox');if(!m||!box)return;const l=m.module_list||[];
+ box.innerHTML=l.map((x,i)=>`<div class="set"><div class="t">${esc(x.name)} <span class="mut">${x.running?'· running':x.trusted?'· approved, restart ConWatch to start':'· not approved'}</span><small>${esc(x.description||'')}<br>Runs: ${esc(x.command)}<br>Permissions: ${esc((x.permissions||[]).join(', ')||'none declared')}<br>Folder: ${esc(x.dir)}<br>Fingerprint: ${esc(x.fingerprint.slice(0,16))}…</small></div><button class="pill" data-trust="${i}">${x.trusted?'Revoke':'Approve…'}</button></div>`).join('')}
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-trust]');if(!b)return;const x=S.meta.module_list[+b.dataset.trust];if(!x)return;
+ if(!x.trusted&&!await confirmBox(`Approve module “${x.name}”?\n\nIt will run this command with YOUR user rights every time ConWatch starts:\n${x.command}\n\nFolder: ${x.dir}\nIf its files change, you must approve it again.`))return;
+ const r=await post('/api/modules/trust',{id:x.name+':'+x.fingerprint,trust:!x.trusted});toast(r.ok?(x.trusted?'Revoked – restart ConWatch to stop it':'Approved – restart ConWatch to start it'):(r.error||'Error'));await pollMeta();renderSettings()});
 async function loadStats(){const d=await get('/api/stats'),st=d.storage,box=$('#statBox');if(!box)return;const age=t=>t?new Date(t*1000).toLocaleDateString():'never';
  box.innerHTML=`<div class="t">Per-application traffic (ETW): <b>${d.etw?'active':'unavailable'}</b>${d.etw?'':'<small>'+esc(d.etw_error||'needs administrator rights')+'</small>'}<br>History: <b>${fmtB(st.db_bytes)}</b> on disk · ${st.minute_rows.toLocaleString()} minutes · ${st.traffic_rows.toLocaleString()} seconds (24 h) · ${st.flow_rows.toLocaleString()} flows · ${st.alert_rows.toLocaleString()} alerts<br>Oldest data: ${age(st.oldest_ts)} · Country database: ${d.geo_updated?age(d.geo_updated):'not installed'} · Modules: ${d.modules}<small>Whole-computer totals come from network interfaces (VPN included); per-application and host data come from ETW flows and can differ.</small></div>`}
 async function saveSet(patch){const r=await post('/api/settings',{...S.meta.settings,...patch});toast(r.ok?'Saved':(r.error||'Error'));await pollMeta();renderSettings()}

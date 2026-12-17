@@ -1,6 +1,7 @@
 //! Local dashboard server. Binds to 127.0.0.1 only.
 
 use crate::{build_engine, data_dir};
+use crate as conwatch_cli_infos;
 use conwatch_core::event::{Alert, AlertLevel, Event};
 use conwatch_core::firewall::{self, Blocked, Dir};
 use conwatch_core::icons;
@@ -65,6 +66,7 @@ struct State {
     geo: Option<Geo>,
     modules: Vec<String>,
     module_errors: Vec<String>,
+    module_infos: Vec<conwatch_cli_infos::ModuleInfo>,
     /// Events produced outside the collector loop (e.g. by a manual scan).
     extra: Vec<Event>,
     /// PNG icons by lower-case exe path (None = extraction failed; do not retry).
@@ -296,6 +298,16 @@ fn update_profile(state: &Shared, name: &str, rules: Option<Vec<ProfileRule>>) -
     }
 }
 
+/// Bytes used in the billing cycle: all interfaces, or only the chosen one.
+fn budget_usage(store: &Store, iface: &str, start: i64) -> (u64, u64) {
+    let st = store.lock().unwrap();
+    if iface.is_empty() {
+        st.usage_since(start).unwrap_or((0, 0))
+    } else {
+        st.usage_iface_since(iface, start).unwrap_or((0, 0))
+    }
+}
+
 fn process_stem(exe: &str) -> String {
     std::path::Path::new(exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| exe.to_string())
 }
@@ -307,19 +319,21 @@ type Row = (String, String, String, u16, bool, u64, u64, bool);
 struct Batch {
     flows: Vec<(i64, Row)>,
     events: Vec<(i64, Event)>,
+    ifaces: Vec<(String, u64, u64)>,
     prune_days: Option<i64>,
 }
 
 fn collector(state: Shared, store: Store) {
-    let (spike, newapp) = {
+    let (spike, newapp, trusted) = {
         let s = state.lock().unwrap();
-        (s.spike_bps.clone(), s.new_app_alerts.clone())
+        (s.spike_bps.clone(), s.new_app_alerts.clone(), s.settings.trusted_modules.clone())
     };
-    let (mut engine, names, errors) = build_engine(spike, newapp);
+    let (mut engine, names, errors, infos) = build_engine(spike, newapp, &trusted);
     {
         let mut s = state.lock().unwrap();
         s.modules = names;
         s.module_errors = errors;
+        s.module_infos = infos;
     }
     let counters = ProcCounters::default();
     let session = match procnet::start(counters.clone()) {
@@ -333,6 +347,8 @@ fn collector(state: Shared, store: Store) {
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut exes: HashMap<u32, String> = HashMap::new();
     let mut saved_exes: HashSet<String> = HashSet::new();
+    let mut etw_seen: HashSet<String> = HashSet::new();
+    let started = std::time::Instant::now();
     let mut pending_flows: Vec<(i64, Row)> = Vec::new();
     let writer = {
         let (tx, rx) = std::sync::mpsc::channel::<Batch>();
@@ -347,6 +363,9 @@ fn collector(state: Shared, store: Store) {
                     .collect();
                 let _ = st.add_flows(&flows);
                 let _ = st.record_all_at(&b.events);
+                if let Some((ts, _)) = b.events.first() {
+                    let _ = st.record_ifaces(*ts, &b.ifaces);
+                }
                 if let Some(days) = b.prune_days {
                     let _ = st.prune(days);
                 }
@@ -378,6 +397,67 @@ fn collector(state: Shared, store: Store) {
     loop {
         thread::sleep(Duration::from_secs(1));
         let mut events = mon.poll().unwrap_or_default();
+        // Per-flow bytes from ETW -> per-minute rows and per-app rates.
+        let mut rates: HashMap<String, (u64, u64)> = HashMap::new();
+        if session.is_some() {
+            if names.len() > 5000 {
+                names.clear();
+                exes.clear();
+            }
+            // Elapsed time between two drains of the ETW counters (monotonic) -> bytes per second.
+            let dt = last_drain.elapsed().as_secs_f64().max(0.2);
+            last_drain = std::time::Instant::now();
+            let drained = counters.take();
+            let minute = now_secs() / 60 * 60;
+            let mut rows: Vec<Row> = Vec::new();
+            for (k, (rx, tx)) in drained {
+                if k.remote.is_loopback() || k.remote.is_unspecified() {
+                    continue;
+                }
+                let app = match mon.name_of(k.pid) {
+                    Some(n) => {
+                        names.insert(k.pid, n.clone());
+                        n
+                    }
+                    None => names.get(&k.pid).cloned().unwrap_or_else(|| {
+                        // Process already gone: use the image recorded when it started.
+                        match counters.image_of(k.pid) {
+                            Some(p) => {
+                                exes.entry(k.pid).or_insert_with(|| p.clone());
+                                std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(p)
+                            }
+                            None => format!("pid {}", k.pid),
+                        }
+                    }),
+                };
+                // Live rates are keyed by executable path so two different "app.exe" stay apart.
+                if let Some(x) = mon.exe_of(k.pid) {
+                    exes.insert(k.pid, x);
+                }
+                let rate_key = exes.get(&k.pid).map(|x| x.to_lowercase()).unwrap_or_else(|| app.to_lowercase());
+                let e = rates.entry(rate_key).or_insert((0, 0));
+                e.0 += rx;
+                e.1 += tx;
+                let exe_path = exes.get(&k.pid).cloned().unwrap_or_default();
+                // ETW sees every flow, so it also catches apps the 1-second socket poll misses
+                // (very short connections, UDP-only programs). The first seconds only prime the list.
+                if is_public(&k.remote) {
+                    let key = if exe_path.is_empty() { app.to_lowercase() } else { exe_path.to_lowercase() };
+                    if etw_seen.insert(key) {
+                        if started.elapsed() < Duration::from_secs(15) {
+                            let _ = store.lock().unwrap().mark_known(if exe_path.is_empty() { &app } else { &exe_path });
+                        } else {
+                            events.push(Event::AppFirstSeen { process: app.clone(), exe: if exe_path.is_empty() { None } else { Some(exe_path.clone()) }, remote: Some(k.remote.to_string()) });
+                        }
+                    }
+                }
+                rows.push((app, exe_path, k.remote.to_string(), k.port, k.udp, rx, tx, !is_public(&k.remote)));
+            }
+            pending_flows.extend(rows.into_iter().map(|r| (minute, r)));
+            for v in rates.values_mut() {
+                *v = ((v.0 as f64 / dt) as u64, (v.1 as f64 / dt) as u64);
+            }
+        }
         // "New application" means never seen before, across restarts.
         if events.iter().any(|e| matches!(e, Event::AppFirstSeen { .. })) {
             let st = store.lock().unwrap();
@@ -436,7 +516,7 @@ fn collector(state: Shared, store: Store) {
                         Ok(()) => (AlertLevel::Warning, format!("Automatically blocked new application: {process}")),
                         Err(e) => (AlertLevel::Critical, format!("Could not block {process}: {e}")),
                     };
-                    extra.push(Event::Alert(Alert { level, source: "auto-block".into(), message: msg, exe: None }));
+                    extra.push(Event::Alert(Alert { level, source: "auto-block".into(), message: msg, exe: Some(exe.clone()) }));
                 }
             }
             all.extend(extra);
@@ -444,13 +524,13 @@ fn collector(state: Shared, store: Store) {
 
         // Data budget: warn once at 80% and once at 100% per billing cycle.
         if tick % 60 == 7 {
-            let (limit_gb, day) = {
+            let (limit_gb, day, iface) = {
                 let s = state.lock().unwrap();
-                (s.settings.budget_gb, s.settings.budget_day)
+                (s.settings.budget_gb, s.settings.budget_day, s.settings.budget_iface.clone())
             };
             if limit_gb > 0 {
                 let start = conwatch_core::budget::cycle_start(now_secs(), day);
-                let used = store.lock().unwrap().usage_since(start).map(|(r, t)| r + t).unwrap_or(0);
+                let used = { let (r, t) = budget_usage(&store, &iface, start); r + t };
                 let limit = limit_gb as u64 * 1_000_000_000;
                 let level: u8 = if used >= limit { 2 } else if used * 10 >= limit * 8 { 1 } else { 0 };
                 let prev = if budget_state.0 == start { budget_state.1 } else { 0 };
@@ -515,52 +595,12 @@ fn collector(state: Shared, store: Store) {
             }
         }
 
-        // Per-flow bytes from ETW -> per-minute rows and per-app rates.
-        let mut rates: HashMap<String, (u64, u64)> = HashMap::new();
-        if session.is_some() {
-            if names.len() > 5000 {
-                names.clear();
-                exes.clear();
-            }
-            // Elapsed time between two drains of the ETW counters (monotonic) -> bytes per second.
-            let dt = last_drain.elapsed().as_secs_f64().max(0.2);
-            last_drain = std::time::Instant::now();
-            let drained = counters.take();
-            let minute = now_secs() / 60 * 60;
-            let mut rows: Vec<Row> = Vec::new();
-            for (k, (rx, tx)) in drained {
-                if k.remote.is_loopback() || k.remote.is_unspecified() {
-                    continue;
-                }
-                let app = match mon.name_of(k.pid) {
-                    Some(n) => {
-                        names.insert(k.pid, n.clone());
-                        n
-                    }
-                    None => names.get(&k.pid).cloned().unwrap_or_else(|| format!("pid {}", k.pid)),
-                };
-                // Live rates are keyed by executable path so two different "app.exe" stay apart.
-                if let Some(x) = mon.exe_of(k.pid) {
-                    exes.insert(k.pid, x);
-                }
-                let rate_key = exes.get(&k.pid).map(|x| x.to_lowercase()).unwrap_or_else(|| app.to_lowercase());
-                let e = rates.entry(rate_key).or_insert((0, 0));
-                e.0 += rx;
-                e.1 += tx;
-                let exe_path = exes.get(&k.pid).cloned().unwrap_or_default();
-                rows.push((app, exe_path, k.remote.to_string(), k.port, k.udp, rx, tx, !is_public(&k.remote)));
-            }
-            pending_flows.extend(rows.into_iter().map(|r| (minute, r)));
-            for v in rates.values_mut() {
-                *v = ((v.0 as f64 / dt) as u64, (v.1 as f64 / dt) as u64);
-            }
-        }
         // Database writes go to a writer thread (original timestamps kept), so the sampler never waits
         // for a report that happens to hold the database.
         let stamp = now_secs();
         let prune_days = if tick.is_multiple_of(3600) { Some(state.lock().unwrap().settings.retention_days as i64) } else { None };
         if !pending_flows.is_empty() || !all.is_empty() || prune_days.is_some() {
-            let _ = writer.send(Batch { flows: std::mem::take(&mut pending_flows), events: all.into_iter().map(|e| (stamp, e)).collect(), prune_days });
+            let _ = writer.send(Batch { flows: std::mem::take(&mut pending_flows), events: all.into_iter().map(|e| (stamp, e)).collect(), ifaces: traffic.ifaces().to_vec(), prune_days });
         }
 
         let sample = sysmon.sample(now_secs());
@@ -799,6 +839,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                     "geo": s.geo.is_some(),
                     "modules": s.modules,
                     "module_errors": s.module_errors,
+                    "module_list": s.module_infos,
                     "unread": unread,
                     "rate": {"rx": s.total_rate.0, "tx": s.total_rate.1},
                     "can_elevate": cfg!(windows) && s.procnet_error.is_some(),
@@ -837,12 +878,12 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let s = state.lock().unwrap();
             let apps: Vec<Value> = apps_raw.into_iter().map(|(a, e, r, x)| json!({"name": a, "exe": e, "rx": r, "tx": x})).collect();
             let mut countries: HashMap<String, (u64, u64)> = HashMap::new();
-            let mut country_apps: HashMap<String, HashMap<String, u64>> = HashMap::new();
+            let mut country_apps: HashMap<String, HashMap<(String, String), u64>> = HashMap::new();
             let mut unclassified = (0u64, 0u64);
             // Every (host, app) pair counts towards its own country, not just the host's top app.
-            for (ip, app, bytes) in &pairs {
+            for (ip, app, exe, bytes) in &pairs {
                 if let Some(cc) = ip.parse::<IpAddr>().ok().and_then(|ip| s.geo.as_ref().and_then(|g| g.country(ip))) {
-                    *country_apps.entry(cc).or_default().entry(app.clone()).or_insert(0) += bytes;
+                    *country_apps.entry(cc).or_default().entry((app.clone(), exe.clone())).or_insert(0) += bytes;
                 }
             }
             let mut hosts = Vec::new();
@@ -862,7 +903,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 }
                 if hosts.len() < 25 {
                     let name = ip.and_then(|ip| s.lookup_host(ip));
-                    hosts.push(json!({"name": name.unwrap_or_else(|| h.ip.clone()), "ip": h.ip, "rx": h.rx, "tx": h.tx, "app": h.top_app, "country": cc}));
+                    hosts.push(json!({"name": name.unwrap_or_else(|| h.ip.clone()), "ip": h.ip, "rx": h.rx, "tx": h.tx, "app": h.top_app, "exe": h.top_exe, "country": cc}));
                 }
             }
             let mut types: HashMap<&'static str, (u64, u64)> = HashMap::new();
@@ -880,9 +921,19 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                     "apps": apps, "hosts": hosts,
                     "types": types.iter().take(15).map(|(n, (r, x))| json!({"name": n, "rx": r, "tx": x})).collect::<Vec<_>>(),
                     "countries": countries.iter().map(|(c, (r, x))| {
-                        let mut apps: Vec<(&String, &u64)> = country_apps.get(c).map(|m| m.iter().collect()).unwrap_or_default();
+                        let mut apps: Vec<(&(String, String), &u64)> = country_apps.get(c).map(|m| m.iter().collect()).unwrap_or_default();
                         apps.sort_by_key(|(_, b)| std::cmp::Reverse(**b));
-                        json!({"code": c, "rx": r, "tx": x, "apps": apps.iter().take(3).map(|(a, _)| a).collect::<Vec<_>>()})
+                        let top: Vec<&(String, String)> = apps.iter().take(3).map(|(k, _)| *k).collect();
+                        // Same program name from two different folders: show the folder to tell them apart.
+                        let label = |k: &(String, String)| {
+                            if top.iter().filter(|o| o.0.eq_ignore_ascii_case(&k.0)).count() > 1 && !k.1.is_empty() {
+                                let dir = std::path::Path::new(&k.1).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                                format!("{} ({dir})", k.0)
+                            } else {
+                                k.0.clone()
+                            }
+                        };
+                        json!({"code": c, "rx": r, "tx": x, "apps": top.iter().map(|k| label(k)).collect::<Vec<_>>()})
                     }).collect::<Vec<_>>(),
                     "local": {"rx": lan.0, "tx": lan.1},
                     "unclassified": {"rx": unclassified.0, "tx": unclassified.1},
@@ -987,6 +1038,30 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 _ => json_resp(json!({"error": "missing exe/blocked"}), 400),
             }
         }
+        (Method::Post, "/api/modules/trust") => {
+            // Approve or revoke one module version ("name:fingerprint"); takes effect after a restart.
+            let v = read_body(&mut req);
+            let (id, trust) = (v["id"].as_str().unwrap_or("").to_string(), v["trust"].as_bool().unwrap_or(false));
+            let mut s = state.lock().unwrap();
+            // Only ids of modules that are actually on disk can be approved.
+            if !s.module_infos.iter().any(|m| format!("{}:{}", m.name, m.fingerprint) == id) {
+                json_resp(json!({"error": "unknown module (changed or removed since the list was loaded)"}), 404)
+            } else {
+                let mut new = s.settings.clone();
+                new.trusted_modules.retain(|t| *t != id);
+                if trust {
+                    new.trusted_modules.push(id);
+                }
+                let new = new.sanitized();
+                match new.save(&settings_path()) {
+                    Ok(()) => {
+                        s.settings = new;
+                        json_resp(json!({"ok": true, "restart_required": true}), 200)
+                    }
+                    Err(e) => json_resp(json!({"error": e}), 500),
+                }
+            }
+        }
         (Method::Post, "/api/notify/test") => match conwatch_core::notify::toast_blocking("ConWatch", "Notifications work.") {
             Ok(()) => json_resp(json!({"ok": true}), 200),
             Err(e) => json_resp(json!({"error": e}), 500),
@@ -1013,7 +1088,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                         let ip: Option<IpAddr> = h.ip.parse().ok();
                         let name = ip.and_then(|ip| s.lookup_host(ip));
                         let cc = ip.and_then(|ip| s.geo.as_ref().and_then(|g| g.country(ip)));
-                        json!({"name": name.unwrap_or_else(|| h.ip.clone()), "ip": h.ip, "rx": h.rx, "tx": h.tx, "app": h.top_app, "country": cc})
+                        json!({"name": name.unwrap_or_else(|| h.ip.clone()), "ip": h.ip, "rx": h.rx, "tx": h.tx, "app": h.top_app, "exe": h.top_exe, "country": cc})
                     })
                     .collect();
                 json_resp(
@@ -1030,14 +1105,45 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 )
             }
         }
-        (Method::Get, "/api/budget") => {
-            let (limit_gb, day) = {
+        (Method::Get, "/api/app_history") => {
+            // Whole history of one application (by executable path when known, else by name).
+            let app = q.get("app").cloned().unwrap_or_default();
+            let exe = q.get("exe").cloned().unwrap_or_default();
+            if app.is_empty() && exe.is_empty() {
+                json_resp(json!({"error": "missing app/exe"}), 400)
+            } else {
+                let since = now_secs() - range;
+                let bucket = (range / 150).max(60);
+                let (series, hosts) = store.lock().unwrap().app_history(&app, &exe, since, bucket).unwrap_or_default();
                 let s = state.lock().unwrap();
-                (s.settings.budget_gb, s.settings.budget_day)
+                let hosts: Vec<Value> = hosts
+                    .iter()
+                    .map(|(ip, r, t)| {
+                        let a: Option<IpAddr> = ip.parse().ok();
+                        let name = a.and_then(|a| s.lookup_host(a));
+                        let cc = a.and_then(|a| s.geo.as_ref().and_then(|g| g.country(a)));
+                        json!({"name": name.unwrap_or_else(|| ip.clone()), "ip": ip, "rx": r, "tx": t, "country": cc})
+                    })
+                    .collect();
+                let (rx, tx) = series.iter().fold((0u64, 0u64), |a, x| (a.0 + x.1, a.1 + x.2));
+                json_resp(json!({"app": app, "exe": exe, "range": range, "bucket": bucket, "now": now_secs(), "series": series, "hosts": hosts, "total": {"rx": rx, "tx": tx}, "flows_available": s.procnet_error.is_none()}), 200)
+            }
+        }
+        (Method::Get, "/api/budget") => {
+            let (limit_gb, day, iface) = {
+                let s = state.lock().unwrap();
+                (s.settings.budget_gb, s.settings.budget_day, s.settings.budget_iface.clone())
             };
             let start = conwatch_core::budget::cycle_start(now_secs(), day);
-            let (rx, tx) = store.lock().unwrap().usage_since(start).unwrap_or((0, 0));
-            json_resp(json!({"limit_gb": limit_gb, "cycle_start": start, "used": rx + tx, "rx": rx, "tx": tx}), 200)
+            let (rx, tx) = budget_usage(store, &iface, start);
+            let next = conwatch_core::budget::cycle_start(start + 32 * 86400, day);
+            json_resp(json!({"limit_gb": limit_gb, "cycle_start": start, "cycle_end": next, "iface": iface, "used": rx + tx, "rx": rx, "tx": tx}), 200)
+        }
+        (Method::Get, "/api/ifaces") => {
+            let l = store.lock().unwrap().interfaces();
+            let all: Vec<&String> = l.iter().map(|(n, _)| n).collect();
+            let l: Vec<(String, u64)> = l.iter().filter(|(n, _)| !conwatch_core::traffic::is_duplicate_binding(n, &all)).cloned().collect();
+            json_resp(json!({"interfaces": l.iter().map(|(n, b)| json!({"name": n, "bytes": b})).collect::<Vec<_>>()}), 200)
         }
         (Method::Get, "/api/stats") => {
             let st = store.lock().unwrap().stats();
@@ -1204,9 +1310,10 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             json_resp(json!({"ok": true}), 200)
         }
         (Method::Get, "/api/system") => {
+            conwatch_core::system::want_gpu(now_secs());
             let s = state.lock().unwrap();
             let since = now_secs() - range.min(3600);
-            let v: Vec<Value> = s.sys_hist.iter().filter(|x| x.ts >= since).map(|x| json!([x.ts, x.cpu, x.mem_used, x.mem_total, x.disk_read, x.disk_write])).collect();
+            let v: Vec<Value> = s.sys_hist.iter().filter(|x| x.ts >= since).map(|x| json!([x.ts, x.cpu, x.mem_used, x.mem_total, x.disk_read, x.disk_write, x.gpu])).collect();
             json_resp(json!({"samples": v}), 200)
         }
         (Method::Post, "/api/settings") => {
@@ -1219,7 +1326,12 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 Err(e) => json_resp(json!({"error": e.to_string()}), 400),
                 Ok(mut new) => {
                     // Profiles are edited only through /api/profiles (so concurrent saves cannot clobber each other).
-                    new.profiles = state.lock().unwrap().settings.profiles.clone();
+                    {
+                        let s = state.lock().unwrap();
+                        new.profiles = s.settings.profiles.clone();
+                        // Module approval has its own endpoint, so a settings save cannot approve code.
+                        new.trusted_modules = s.settings.trusted_modules.clone();
+                    }
                     let new = new.sanitized();
                     // Persist first; only a successful save changes the running settings.
                     match new.save(&settings_path()) {

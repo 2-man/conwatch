@@ -57,6 +57,10 @@ pub struct Settings {
     /// Alert sources that are dropped (not stored, no notification).
     pub muted_sources: Vec<String>,
     /// Firewall profiles: name -> executables to block (applied on request).
+    /// Network interface the budget counts ('' = all interfaces).
+    pub budget_iface: String,
+    /// Modules the user has approved ("name:fingerprint"); others are listed but never started.
+    pub trusted_modules: Vec<String>,
     pub profiles: std::collections::BTreeMap<String, Vec<ProfileRule>>,
 }
 
@@ -75,6 +79,8 @@ impl Default for Settings {
             budget_day: 1,
             notify: true,
             muted_sources: Vec::new(),
+            budget_iface: String::new(),
+            trusted_modules: Vec::new(),
             profiles: Default::default(),
         }
     }
@@ -88,6 +94,11 @@ impl Settings {
         }
         self.retention_days = self.retention_days.clamp(1, 3650);
         self.spike_mb_s = self.spike_mb_s.clamp(1, 10_000);
+        self.budget_iface.truncate(120);
+        self.trusted_modules.retain(|s| !s.is_empty() && s.len() <= 200);
+        self.trusted_modules.sort();
+        self.trusted_modules.dedup();
+        self.trusted_modules.truncate(200);
         self.muted_sources.retain(|s| !s.is_empty() && s.len() <= 80);
         self.muted_sources.sort();
         self.muted_sources.dedup();

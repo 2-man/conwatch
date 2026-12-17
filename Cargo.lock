@@ -308,6 +308,7 @@ name = "conwatch-cli"
 version = "0.2.0"
 dependencies = [
  "conwatch-core",
+ "serde",
  "serde_json",
  "tiny_http",
  "winresource",
@@ -325,6 +326,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "toml 0.8.2",
  "windows 0.58.0",

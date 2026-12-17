@@ -183,6 +183,21 @@ pub fn load_dir(dir: &Path) -> (Vec<ExternalModule>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fingerprint_changes_with_the_script() {
+        let d = std::env::temp_dir().join(format!("cw-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("module.toml"), "name = \"m\"\ncommand = \"python\"\nargs = [\"m.py\"]\n").unwrap();
+        std::fs::write(d.join("m.py"), "print(1)").unwrap();
+        let a = super::scan_dir(d.parent().unwrap()).0.into_iter().find(|c| c.dir == d).unwrap();
+        std::fs::write(d.join("m.py"), "print(2)").unwrap();
+        let b = super::scan_dir(d.parent().unwrap()).0.into_iter().find(|c| c.dir == d).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_ne!(a.trust_id(), b.trust_id());
+        assert!(a.trust_id().starts_with("m:"));
+    }
+
     use super::*;
 
     #[test]
@@ -197,4 +212,67 @@ mod tests {
         let a: Action = serde_json::from_str(r#"{"action":"alert","level":"critical","message":"m"}"#).unwrap();
         assert!(matches!(a, Action::Alert { level: AlertLevel::Critical, .. }));
     }
+}
+
+/// A module found on disk (not started yet).
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+    /// SHA-256 over the manifest and every file named in its arguments (inside the module folder).
+    pub fingerprint: String,
+}
+
+impl Candidate {
+    /// "name:fingerprint" - what the user approves. Any change to the code changes the id.
+    pub fn trust_id(&self) -> String {
+        format!("{}:{}", self.manifest.name, self.fingerprint)
+    }
+}
+
+fn fingerprint_of(dir: &Path, manifest_text: &str, manifest: &Manifest) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(manifest_text.as_bytes());
+    for a in &manifest.args {
+        let p = dir.join(a);
+        // Only files inside the module folder count; anything else is hashed by name.
+        match p.canonicalize().ok().zip(dir.canonicalize().ok()) {
+            Some((f, d)) if f.starts_with(&d) && f.is_file() => {
+                h.update(std::fs::read(&f).unwrap_or_default());
+            }
+            _ => h.update(a.as_bytes()),
+        }
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// List modules without starting them. Returns candidates and human-readable errors.
+pub fn scan_dir(dir: &Path) -> (Vec<Candidate>, Vec<String>) {
+    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    let Ok(rd) = std::fs::read_dir(dir) else { return (out, errs) };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("module.toml").is_file()).collect();
+    dirs.sort();
+    for d in dirs {
+        let text = match std::fs::read_to_string(d.join("module.toml")) {
+            Ok(t) => t,
+            Err(e) => {
+                errs.push(format!("{}: {e}", d.display()));
+                continue;
+            }
+        };
+        match toml::from_str::<Manifest>(&text) {
+            Ok(m) => {
+                let fingerprint = fingerprint_of(&d, &text, &m);
+                out.push(Candidate { dir: d, manifest: m, fingerprint });
+            }
+            Err(e) => errs.push(format!("{}: {e}", d.display())),
+        }
+    }
+    (out, errs)
+}
+
+/// Start an approved candidate.
+pub fn start(c: &Candidate) -> Result<ExternalModule, String> {
+    ExternalModule::spawn(&c.dir, c.manifest.clone())
 }

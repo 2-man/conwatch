@@ -32,12 +32,18 @@ pub struct DeviceRow {
     pub last_seen: i64,
 }
 
+/// (minute bucket, rx, tx) series and (ip, rx, tx) top hosts of one application.
+pub type AppHistory = (Vec<(i64, u64, u64)>, Vec<(String, u64, u64)>);
+type HostAcc = (u64, u64, std::collections::HashMap<(String, String), u64>);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostUsage {
     pub ip: String,
     pub rx: u64,
     pub tx: u64,
     pub top_app: String,
+    /// Executable path of the top application ('' if unknown).
+    pub top_exe: String,
 }
 
 /// Everything the Breakdown view needs, computed from one pass over `flows`.
@@ -51,7 +57,7 @@ pub struct Breakdown {
     /// Local-network (rx, tx).
     pub lan: (u64, u64),
     /// (ip, app, bytes) for every WAN pair, so callers can attribute hosts to several apps.
-    pub pairs: Vec<(String, String, u64)>,
+    pub pairs: Vec<(String, String, String, u64)>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -142,6 +148,7 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS exe_stamps(exe TEXT PRIMARY KEY COLLATE NOCASE, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS known_apps(app TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY, ip TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS traffic_iface(minute INTEGER NOT NULL, iface TEXT NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, PRIMARY KEY(minute, iface));
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS device_names(mac TEXT PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS alerts(ts INTEGER NOT NULL, level TEXT NOT NULL, source TEXT NOT NULL, message TEXT NOT NULL);",
@@ -194,6 +201,64 @@ impl Storage {
         }
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+
+    /// Add per-interface byte counts to the minute containing `ts`.
+    pub fn record_ifaces(&self, ts: i64, ifaces: &[(String, u64, u64)]) -> Result<(), String> {
+        for (name, rx, tx) in ifaces {
+            self.db
+                .execute(
+                    "INSERT INTO traffic_iface VALUES(?1/60*60, ?2, ?3, ?4) ON CONFLICT(minute, iface) DO UPDATE SET rx = rx + ?3, tx = tx + ?4",
+                    params![ts, name, *rx as i64, *tx as i64],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Interfaces that moved data in the last 90 days: (name, total bytes), biggest first.
+    pub fn interfaces(&self) -> Vec<(String, u64)> {
+        let Ok(mut st) = self.db.prepare("SELECT iface, SUM(rx)+SUM(tx) FROM traffic_iface GROUP BY iface ORDER BY 2 DESC LIMIT 50") else { return Vec::new() };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Total (rx, tx) bytes of one interface since `since` (minute resolution).
+    pub fn usage_iface_since(&self, iface: &str, since: i64) -> Result<(u64, u64), String> {
+        self.db
+            .query_row(
+                "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic_iface WHERE iface=?1 AND minute>=?2/60*60",
+                params![iface, since],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Per-minute (minute, rx, tx) of one application (by exe path, or by name when `exe` is empty)
+    /// since `since`, bucketed to `bucket_secs`; plus its top remote hosts.
+    pub fn app_history(&self, app: &str, exe: &str, since: i64, bucket_secs: i64) -> Result<AppHistory, String> {
+        let b = bucket_secs.max(60);
+        let (cond, key) = if exe.is_empty() { ("app = ?1 COLLATE NOCASE", app) } else { ("exe = ?1 COLLATE NOCASE", exe) };
+        let mut st = self
+            .db
+            .prepare(&format!("SELECT (minute/?3)*?3, SUM(rx), SUM(tx) FROM flows WHERE {cond} AND minute >= ?2 AND lan = 0 GROUP BY 1 ORDER BY 1"))
+            .map_err(|e| e.to_string())?;
+        let series = st
+            .query_map(params![key, since, b], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut st = self
+            .db
+            .prepare(&format!("SELECT ip, SUM(rx), SUM(tx) FROM flows WHERE {cond} AND minute >= ?2 AND lan = 0 GROUP BY ip ORDER BY SUM(rx)+SUM(tx) DESC, ip LIMIT 15"))
+            .map_err(|e| e.to_string())?;
+        let hosts = st
+            .query_map(params![key, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok((series, hosts))
     }
 
     /// Persist (timestamp, event) pairs in one transaction.
@@ -303,10 +368,10 @@ impl Storage {
             .map_err(|e| e.to_string())?;
         let mut rows = st.query(params![since, until]).map_err(|e| e.to_string())?;
         let mut apps: HashMap<(String, String), (u64, u64)> = HashMap::new();
-        let mut hosts: HashMap<String, (u64, u64, HashMap<String, u64>)> = HashMap::new();
+        let mut hosts: HashMap<String, HostAcc> = HashMap::new();
         let mut ports: HashMap<(u16, bool), (u64, u64)> = HashMap::new();
         let mut lan = (0u64, 0u64);
-        let mut pair_map: HashMap<(String, String), u64> = HashMap::new();
+        let mut pair_map: HashMap<(String, String, String), u64> = HashMap::new();
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let (app, ip): (String, String) = (r.get(0).map_err(|e| e.to_string())?, r.get(1).map_err(|e| e.to_string())?);
             let port = r.get::<_, i64>(2).map_err(|e| e.to_string())? as u16;
@@ -320,14 +385,15 @@ impl Storage {
                 continue;
             }
             let exe: String = r.get(7).map_err(|e| e.to_string())?;
+                        let exe_for_host = exe.clone();
             let a = apps.entry((app.clone(), exe)).or_default();
             a.0 += rx;
             a.1 += tx;
-            *pair_map.entry((ip.clone(), app.clone())).or_default() += rx + tx;
+            *pair_map.entry((ip.clone(), app.clone(), exe_for_host.clone())).or_default() += rx + tx;
             let h = hosts.entry(ip).or_default();
             h.0 += rx;
             h.1 += tx;
-            *h.2.entry(app).or_default() += rx + tx;
+            *h.2.entry((app, exe_for_host)).or_default() += rx + tx;
             let p = ports.entry((port, udp)).or_default();
             p.0 += rx;
             p.1 += tx;
@@ -338,15 +404,15 @@ impl Storage {
         let mut hosts: Vec<HostUsage> = hosts
             .into_iter()
             .map(|(ip, (rx, tx, by_app))| {
-                let top_app = by_app.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(a, _)| a).unwrap_or_default();
-                HostUsage { ip, rx, tx, top_app }
+                let (top_app, top_exe) = by_app.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(a, _)| a).unwrap_or_default();
+                HostUsage { ip, rx, tx, top_app, top_exe }
             })
             .collect();
         hosts.sort_by(|a, b| (b.rx + b.tx).cmp(&(a.rx + a.tx)).then_with(|| a.ip.cmp(&b.ip)));
         hosts.truncate(host_limit);
         let mut ports: Vec<_> = ports.into_iter().map(|((p, u), (r, t))| (p, u, r, t)).collect();
         ports.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
-        let pairs = pair_map.into_iter().map(|((i, a), b)| (i, a, b)).collect();
+        let pairs = pair_map.into_iter().map(|((i, a, x), b)| (i, a, x, b)).collect();
         Ok(Breakdown { apps, hosts, ports, lan, pairs })
     }
 
@@ -377,7 +443,7 @@ impl Storage {
             .map_err(|e| e.to_string())?;
         let rows = st
             .query_map(params![since, limit as i64], |r| {
-                Ok(HostUsage { ip: r.get(0)?, rx: r.get::<_, i64>(1)? as u64, tx: r.get::<_, i64>(2)? as u64, top_app: r.get::<_, Option<String>>(3)?.unwrap_or_default() })
+                Ok(HostUsage { ip: r.get(0)?, rx: r.get::<_, i64>(1)? as u64, tx: r.get::<_, i64>(2)? as u64, top_app: r.get::<_, Option<String>>(3)?.unwrap_or_default(), top_exe: String::new() })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
@@ -604,7 +670,7 @@ impl Storage {
         self.db
             .execute_batch(&format!(
                 "DELETE FROM traffic WHERE ts<{raw_cut} AND ts/60*60 IN (SELECT minute FROM traffic_min); DELETE FROM traffic_min WHERE minute<{cut};
-                 DELETE FROM flows WHERE minute<{cut}; DELETE FROM alerts WHERE ts<{cut};"
+                 DELETE FROM flows WHERE minute<{cut}; DELETE FROM traffic_iface WHERE minute<{cut}; DELETE FROM alerts WHERE ts<{cut};"
             ))
             .map_err(|e| e.to_string())
     }
@@ -661,6 +727,35 @@ mod tests {
         assert_eq!((b.apps[1].1.as_str(), b.apps[1].2), ("C:\\a\\app.exe", 150));
         // A time window excludes other minutes.
         assert!(s.breakdown_between(120, 180, 15, 100).unwrap().apps.is_empty());
+    }
+
+    #[test]
+    fn hosts_and_app_history_are_keyed_by_path() {
+        let s = Storage::open_memory().unwrap();
+        let mk = |exe: &'static str, ip: &'static str, minute, rx| Flow { minute, app: "app.exe", exe, ip, port: 443, udp: false, rx, tx: 0, lan: false };
+        s.add_flow(&mk("C:\\a\\app.exe", "1.1.1.1", 60, 100)).unwrap();
+        s.add_flow(&mk("C:\\b\\app.exe", "1.1.1.1", 60, 300)).unwrap();
+        s.add_flow(&mk("C:\\a\\app.exe", "2.2.2.2", 180, 50)).unwrap();
+        let b = s.breakdown_since(0, 15, 100).unwrap();
+        let h = b.hosts.iter().find(|h| h.ip == "1.1.1.1").unwrap();
+        assert_eq!(h.top_exe, "C:\\b\\app.exe");
+        assert!(b.pairs.iter().any(|p| p.0 == "1.1.1.1" && p.2 == "C:\\a\\app.exe" && p.3 == 100));
+        let (series, hosts) = s.app_history("app.exe", "C:\\a\\app.exe", 0, 60).unwrap();
+        assert_eq!(series, vec![(60, 100, 0), (180, 50, 0)]);
+        assert_eq!(hosts.len(), 2);
+        // By name only (path unknown) both programs count.
+        assert_eq!(s.app_history("app.exe", "", 0, 3600).unwrap().0, vec![(0, 450, 0)]);
+    }
+
+    #[test]
+    fn per_interface_usage_accumulates() {
+        let s = Storage::open_memory().unwrap();
+        let now = now_secs();
+        s.record_ifaces(now, &[("Wi-Fi".into(), 100, 10), ("VPN".into(), 5, 5)]).unwrap();
+        s.record_ifaces(now + 1, &[("Wi-Fi".into(), 50, 0)]).unwrap();
+        assert_eq!(s.usage_iface_since("Wi-Fi", now - 100).unwrap(), (150, 10));
+        assert_eq!(s.usage_iface_since("VPN", now - 100).unwrap(), (5, 5));
+        assert_eq!(s.interfaces()[0].0, "Wi-Fi");
     }
 
     #[test]

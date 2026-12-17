@@ -16,6 +16,7 @@ dns-lookup = "2"
 maxminddb = "0.24"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 toml = "0.8"

@@ -8,6 +8,7 @@ i rozmawia z nim przez **stdin/stdout, jedna wiadomość JSON na linię**.
 Wrzuć katalog modułu do jednego z miejsc:
 
 - `%LOCALAPPDATA%\ConWatch\modules\<nazwa>\` (Windows)
+- **zatwierdzanie**: moduł to program uruchamiany z Twoimi uprawnieniami, więc startuje dopiero po zatwierdzeniu w Ustawienia → Modules (pokazuje komendę, uprawnienia i odcisk SHA-256 manifestu i plików z `args`). Zmiana plików unieważnia zatwierdzenie; zmiana wchodzi w życie po restarcie ConWatch
 - dodatkowy katalog wskazany zmienną `CONWATCH_MODULES_DIR` (bieżący katalog roboczy nie jest już przeszukiwany)
 
 Sprawdź: `conwatch modules`.
