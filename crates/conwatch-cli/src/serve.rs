@@ -366,7 +366,9 @@ fn collector(state: Shared, store: Store) {
             }
             let drained = counters.take();
             let minute = now_secs() / 60 * 60;
-            let mut rows: Vec<(String, String, String, u16, bool, u64, u64, bool)> = Vec::new();
+            /// (app, exe, remote ip, port, udp, rx, tx, lan)
+            type Row = (String, String, String, u16, bool, u64, u64, bool);
+            let mut rows: Vec<Row> = Vec::new();
             for (k, (rx, tx)) in drained {
                 if k.remote.is_loopback() || k.remote.is_unspecified() {
                     continue;
