@@ -284,7 +284,7 @@ $('#viewSeg').innerHTML=`<button data-view="graph" title="Graph">${ICON.graph}</
 $('#rangeSel').innerHTML=RANGES.map(([v,n])=>`<option value="${v}">${n}</option>`).join('');
 function show(t){S.tab=t;localStorage.cwTab=t;document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.id==='t-'+t));
  document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));$('#gear').classList.toggle('on',t==='settings');
- if(t==='settings')renderSettings();poll(true)}
+ if(t==='settings')renderSettings();poll(true).then(()=>{if(S.tab==='settings')renderSettings()})}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)show(b.dataset.tab);const v=e.target.closest('[data-view]');if(v){S.view=v.dataset.view;localStorage.cwView=S.view;applyView();poll(true)}});
 $('#gear').onclick=()=>show('settings');
 $('#rangeSel').value=S.range;$('#rangeSel').onchange=e=>{S.range=+e.target.value;localStorage.cwRange=S.range;S.sm=null;S.ymax=0;poll(true)};
@@ -394,7 +394,7 @@ document.addEventListener('click',async e=>{if(e.target.id==='mapGeo'){const t=e
 /* ---------- firewall ---------- */
 async function fwSet(app,dir,blocked){if(app.protected&&blocked&&!await confirmBox(`${app.name} is part of Windows or ConWatch. Blocking it can break your system. Block anyway?`))return;
  const r=await post('/api/firewall',{exe:app.exe,dir,blocked});if(r.error)toast(r.error);else toast((blocked?'Blocked ':'Allowed ')+app.name);pollFw()}
-function renderFw(){const f=S.fw;if(!f)return;$('#fwState').textContent=f.can_block?'Windows Firewall rules':'Not supported on this system';$('#fwMode').value=f.auto_block?'auto':'manual';
+function renderFw(){const f=S.fw;if(!f)return;$('#fwState').textContent=f.can_block?'Windows Firewall rules':(f.fw_error?'Firewall state unknown: '+f.fw_error:'Not supported on this system');$('#fwMode').value=f.auto_block?'auto':'manual';
  const q=$('#fwSearch').value.toLowerCase(),flt=$('#fwFilter').value;
  let apps=f.apps.filter(a=>(!q||a.name.toLowerCase().includes(q))&&(flt==='all'||(flt==='active'?a.active:(a.in_blocked||a.out_blocked))));
  S.fwApps=apps;let html='',last=null;
@@ -415,7 +415,13 @@ function renderFw(){const f=S.fw;if(!f)return;$('#fwState').textContent=f.can_bl
 document.addEventListener('click',e=>{const b=e.target.closest('[data-fw]');if(b){const a=S.fw.apps.find(a=>(a.exe||a.name)===b.dataset.id);if(a)fwSet(a,b.dataset.fw,!(b.dataset.fw==='in'?a.in_blocked:a.out_blocked))}
  const o=e.target.closest('[data-open]');if(o){const k=o.dataset.open;S.open.has(k)?S.open.delete(k):S.open.add(k);renderFw()}});
 document.addEventListener('change',e=>{const s=e.target.closest('[data-sel]');if(s){s.checked?S.sel.add(s.dataset.sel):S.sel.delete(s.dataset.sel);renderFw()}});
-async function bulk(blocked){for(const exe of [...S.sel]){const a=S.fw.apps.find(a=>a.exe===exe);if(a&&!(a.protected&&blocked))await post('/api/firewall',{exe,dir:'both',blocked})}S.sel.clear();toast(blocked?'Blocked selected apps (system apps skipped)':'Allowed selected apps');pollFw()}
+async function bulk(blocked){let ok=0,skipped=0;const failed=[];
+ for(const exe of [...S.sel]){const a=S.fw.apps.find(a=>a.exe===exe);if(!a||(a.protected&&blocked)){skipped++;S.sel.delete(exe);continue}
+  let r;try{r=await post('/api/firewall',{exe,dir:'both',blocked})}catch(e){r={error:String(e)}}
+  if(r.error)failed.push(a.name+': '+r.error);else{ok++;S.sel.delete(exe)}}
+ const total=ok+failed.length;
+ toast(`${blocked?'Blocked':'Allowed'} ${ok} of ${total}`+(skipped?` (${skipped} skipped: system apps)`:'')+(failed.length?` — failed: ${failed[0]}${failed.length>1?` (+${failed.length-1} more)`:''}`:''));
+ pollFw()}
 $('#blockSel').onclick=()=>bulk(true);$('#allowSel').onclick=()=>bulk(false);
 ['fwSearch','fwFilter'].forEach(i=>$('#'+i).addEventListener('input',renderFw));
 $('#fwMode').onchange=async e=>{const s={...S.meta.settings,auto_block_new_apps:e.target.value==='auto'};if(s.auto_block_new_apps&&!await confirmBox('Every application seen for the first time will be blocked automatically (system components are skipped). This can break software you have not used yet. Enable?')){e.target.value='manual';return}
@@ -483,17 +489,18 @@ function applyMeta(){const m=S.meta;if(!m)return;const t=m.settings.theme;if(t&&
  $('#ver').textContent='v'+m.version;const bd=$('#badge');bd.style.display=m.unread?'flex':'none';bd.textContent=m.unread>99?'99+':m.unread;
  $('#adminBanner').classList.toggle('show',!!m.can_elevate&&(S.tab==='traffic'||S.tab==='firewall'))}
 async function pollMeta(){S.meta=await get('/api/meta');applyMeta()}
-let n=0;
-async function poll(force){try{if(!S.meta||force||n%4===0)await pollMeta();
+let n=0,polling=false;
+async function poll(force){if(polling&&!force)return;polling=true;try{if(!S.meta||force||n%4===0)await pollMeta();
   if(S.tab==='traffic')await pollTraffic();
   else if(S.tab==='firewall'&&(force||n%2===0))await pollFw();
   else if(S.tab==='alerts'&&(force||n%3===0))await pollAlerts();
   else if(S.tab==='network'&&(force||n%2===0))await pollNet();
   else if(S.tab==='system')await pollSys();
   applyMeta();
-  if(S.ov)$('#speed').innerHTML=`<span class="rx">▼ ${fmtR(S.ov.rate.rx)}</span>&nbsp;&nbsp;<span class="tx">▲ ${fmtR(S.ov.rate.tx)}</span>`}catch(e){}}
+  if(S.ov)$('#speed').innerHTML=`<span class="rx">▼ ${fmtR(S.ov.rate.rx)}</span>&nbsp;&nbsp;<span class="tx">▲ ${fmtR(S.ov.rate.tx)}</span>`}catch(e){}finally{polling=false}}
 applyView();show(S.tab);
-setInterval(()=>{n++;poll(false)},1500);
+setInterval(()=>{if(document.hidden)return;n++;poll(false)},1500);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll(true)});
 addEventListener('resize',()=>{drawTraffic();drawMini();renderSys();renderFw()});
 </script>
 </body>

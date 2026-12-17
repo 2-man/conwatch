@@ -31,7 +31,7 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          & "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe" installer\conwatch.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\conwatch.iss
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: zip -r ${{ matrix.asset }} target/release/conwatch target/release/conwatch-app LICENSE README.md modules

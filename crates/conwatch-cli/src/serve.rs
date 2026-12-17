@@ -36,6 +36,8 @@ struct State {
     online: HashSet<String>,
     scanning: bool,
     blocked: Vec<Blocked>,
+    /// Why the firewall rules could not be read (None = last read succeeded).
+    fw_error: Option<String>,
     /// None = per-app tracking active; Some(reason) = unavailable.
     procnet_error: Option<String>,
     settings: Settings,
@@ -284,9 +286,15 @@ fn collector(state: Shared, store: Store) {
         if tick.is_multiple_of(30) {
             // netsh is slow; refresh the cached list rarely (and right after changes).
             drop(s);
-            let b = firewall::blocked();
+            let b = firewall::try_blocked();
             s = state.lock().unwrap();
-            s.blocked = b;
+            match b {
+                Ok(b) => {
+                    s.blocked = b;
+                    s.fw_error = None;
+                }
+                Err(e) => s.fw_error = Some(e),
+            }
         }
         drop(s);
         let _ = store.lock().unwrap().set_exes(&pairs);
@@ -606,7 +614,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             }
             let mut list: Vec<Value> = apps.into_values().collect();
             list.sort_by_key(|a| (!a["active"].as_bool().unwrap_or(false), a["name"].as_str().unwrap_or("").to_lowercase()));
-            json_resp(json!({"apps": list, "auto_block": s.settings.auto_block_new_apps, "can_block": cfg!(windows)}), 200)
+            json_resp(json!({"apps": list, "auto_block": s.settings.auto_block_new_apps, "can_block": cfg!(windows) && s.fw_error.is_none(), "fw_error": s.fw_error}), 200)
         }
         (Method::Post, "/api/firewall") => {
             let b = read_body(&mut req);
@@ -618,16 +626,40 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                         "out" => vec![Dir::Out],
                         _ => vec![Dir::Out, Dir::In],
                     };
-                    let mut res = Ok(());
-                    for d in dirs {
-                        let r = if blocked { firewall::block_dir(&exe, d) } else { firewall::unblock_dir(&exe, d) };
-                        res = res.and(r);
+                    // Run every direction, then re-read the rules to confirm the result.
+                    let mut errors: Vec<String> = Vec::new();
+                    let mut dirs_done = Vec::new();
+                    for d in &dirs {
+                        let r = if blocked { firewall::block_dir(&exe, *d) } else { firewall::unblock_dir(&exe, *d) };
+                        match r {
+                            Ok(()) => dirs_done.push(*d),
+                            Err(e) => errors.push(e),
+                        }
                     }
-                    let nb = firewall::blocked();
-                    state.lock().unwrap().blocked = nb;
-                    match res {
-                        Ok(()) => json_resp(json!({"ok": true}), 200),
-                        Err(e) => json_resp(json!({"error": e}), 500),
+                    let fresh = firewall::try_blocked();
+                    if let Ok(nb) = &fresh {
+                        for d in &dirs_done {
+                            let on = nb.iter().any(|b| b.exe.eq_ignore_ascii_case(&exe) && if *d == Dir::In { b.inbound } else { b.outbound });
+                            if on != blocked {
+                                errors.push(format!("rule for {exe} was not {} ({})", if blocked { "created" } else { "removed" }, if *d == Dir::In { "in" } else { "out" }));
+                            }
+                        }
+                    }
+                    {
+                        let mut st = state.lock().unwrap();
+                        match fresh {
+                            Ok(nb) => {
+                                st.blocked = nb;
+                                st.fw_error = None;
+                            }
+                            Err(e) => st.fw_error = Some(e),
+                        }
+                    }
+                    if errors.is_empty() {
+                        json_resp(json!({"ok": true}), 200)
+                    } else {
+                        errors.dedup();
+                        json_resp(json!({"error": errors.join("; ")}), 500)
                     }
                 }
                 _ => json_resp(json!({"error": "missing exe/blocked"}), 400),
@@ -637,11 +669,10 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let important = q.get("filter").map(|f| f != "all").unwrap_or(true);
             let since = if range >= 31 * 86400 { 0 } else { now_secs() - range };
             let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
-            let rows = store.lock().unwrap().recent_alerts(500, important, since).unwrap_or_default();
+            let rows = store.lock().unwrap().recent_alerts(500, important, since, &needle).unwrap_or_default();
             let s = state.lock().unwrap();
             let items: Vec<Value> = rows
                 .into_iter()
-                .filter(|r| needle.is_empty() || r.alert.message.to_lowercase().contains(&needle) || r.alert.source.to_lowercase().contains(&needle))
                 .map(|r| {
                     // "... first network connection to <ip>" -> attach a host name when known.
                     let host = r.alert.message.rsplit_once(" to ").and_then(|(_, ip)| ip.parse::<IpAddr>().ok()).and_then(|ip| s.resolver.lookup(ip));

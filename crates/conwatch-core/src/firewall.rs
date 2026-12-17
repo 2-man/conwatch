@@ -89,10 +89,16 @@ fn netsh(args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Current ConWatch rules, or the reason they could not be read (so callers can tell "no rules"
+/// from "unknown").
 #[cfg(windows)]
+pub fn try_blocked() -> Result<Vec<Blocked>, String> {
+    let out = netsh(&["advfirewall", "firewall", "show", "rule", "name=all"])?;
+    Ok(merge_rules(out.lines().filter_map(parse_rule_line)))
+}
+
 pub fn blocked() -> Vec<Blocked> {
-    let out = netsh(&["advfirewall", "firewall", "show", "rule", "name=all"]).unwrap_or_default();
-    merge_rules(out.lines().filter_map(parse_rule_line))
+    try_blocked().unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -123,8 +129,8 @@ fn delete_legacy(exe: &str) {
 }
 
 #[cfg(not(windows))]
-pub fn blocked() -> Vec<Blocked> {
-    Vec::new()
+pub fn try_blocked() -> Result<Vec<Blocked>, String> {
+    Err("firewall control is not implemented on this platform yet".into())
 }
 #[cfg(not(windows))]
 pub fn block_dir(exe: &str, _dir: Dir) -> Result<(), String> {

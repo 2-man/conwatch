@@ -8,7 +8,7 @@ i rozmawia z nim przez **stdin/stdout, jedna wiadomość JSON na linię**.
 Wrzuć katalog modułu do jednego z miejsc:
 
 - `%LOCALAPPDATA%\ConWatch\modules\<nazwa>\` (Windows)
-- `./modules/<nazwa>/` (katalog, z którego uruchamiasz `conwatch`)
+- dodatkowy katalog wskazany zmienną `CONWATCH_MODULES_DIR` (bieżący katalog roboczy nie jest już przeszukiwany)
 
 Sprawdź: `conwatch modules`.
 

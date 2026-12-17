@@ -64,7 +64,7 @@ pub struct LocalIface {
 pub fn local_ifaces() -> Vec<LocalIface> {
     let nets = sysinfo::Networks::new_with_refreshed_list();
     let mut out = Vec::new();
-    for (_, data) in nets.iter() {
+    for data in nets.values() {
         let mac = data.mac_address().to_string().to_lowercase();
         if mac == "00:00:00:00:00:00" {
             continue;

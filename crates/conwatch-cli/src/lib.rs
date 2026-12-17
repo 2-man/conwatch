@@ -23,7 +23,8 @@ pub fn data_dir() -> PathBuf {
     d
 }
 
-/// Engine with built-in modules plus user modules from `<data>/modules` and `./modules`.
+/// Engine with built-in modules plus user modules from `<data>/modules`. The current working
+/// directory is deliberately not searched; set `CONWATCH_MODULES_DIR` to add one explicitly.
 pub fn build_engine(spike_bps: Arc<AtomicU64>, new_app_alerts: Arc<AtomicBool>) -> (Engine, Vec<String>, Vec<String>) {
     let mut engine = Engine::new();
     engine.register(Box::new(NewAppAlert { enabled: new_app_alerts }));
@@ -31,7 +32,11 @@ pub fn build_engine(spike_bps: Arc<AtomicU64>, new_app_alerts: Arc<AtomicBool>) 
     engine.register(Box::new(SpikeAlert::shared(spike_bps)));
     let mut names = vec!["new-app-alert".to_string(), "new-device-alert".into(), "spike-alert".into()];
     let mut errors = Vec::new();
-    for dir in [data_dir().join("modules"), PathBuf::from("modules")] {
+    let mut dirs = vec![data_dir().join("modules")];
+    if let Some(extra) = std::env::var_os("CONWATCH_MODULES_DIR") {
+        dirs.push(PathBuf::from(extra));
+    }
+    for dir in dirs {
         let (mods, errs) = external::load_dir(&dir);
         errors.extend(errs);
         for m in mods {

@@ -69,6 +69,7 @@ impl Storage {
                  minute INTEGER NOT NULL, app TEXT NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL, udp INTEGER NOT NULL,
                  rx INTEGER NOT NULL, tx INTEGER NOT NULL, lan INTEGER NOT NULL,
                  PRIMARY KEY(minute, app, ip, port, udp));
+             CREATE INDEX IF NOT EXISTS flows_ip_minute ON flows(ip, minute);
              CREATE TABLE IF NOT EXISTS app_exes(app TEXT PRIMARY KEY, exe TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS known_apps(app TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY, ip TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
@@ -242,15 +243,18 @@ impl Storage {
 
     // ---- alerts -------------------------------------------------------------
 
-    pub fn recent_alerts(&self, limit: usize, important_only: bool, since: i64) -> Result<Vec<AlertRow>, String> {
+    /// Newest alerts first. `needle` (case-insensitive substring of source or message) is applied
+    /// in SQL before `limit`, so old matches are still found.
+    pub fn recent_alerts(&self, limit: usize, important_only: bool, since: i64, needle: &str) -> Result<Vec<AlertRow>, String> {
         let sql = if important_only {
-            "SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=? AND level != 'info' ORDER BY ts DESC, rowid DESC LIMIT ?"
+            "SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=?1 AND level != 'info' AND (?2 = '' OR instr(lower(message), ?2) > 0 OR instr(lower(source), ?2) > 0) ORDER BY ts DESC, rowid DESC LIMIT ?3"
         } else {
-            "SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=? ORDER BY ts DESC, rowid DESC LIMIT ?"
+            "SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=?1 AND (?2 = '' OR instr(lower(message), ?2) > 0 OR instr(lower(source), ?2) > 0) ORDER BY ts DESC, rowid DESC LIMIT ?3"
         };
+        let needle = needle.to_lowercase();
         let mut st = self.db.prepare(sql).map_err(|e| e.to_string())?;
         let rows = st
-            .query_map(params![since, limit as i64], |r| {
+            .query_map(params![since, needle, limit as i64], |r| {
                 let lvl: String = r.get(2)?;
                 let level = match lvl.as_str() {
                     "critical" => AlertLevel::Critical,
@@ -327,11 +331,24 @@ mod tests {
         s.record(&Event::Alert(Alert { level: AlertLevel::Info, source: "t".into(), message: "i".into() })).unwrap();
         assert_eq!(s.traffic_buckets(0, 60).unwrap()[0].1, 2000);
         assert_eq!(s.usage_since(0).unwrap(), (2000, 1000));
-        assert_eq!(s.recent_alerts(5, false, 0).unwrap().len(), 2);
-        assert_eq!(s.recent_alerts(5, true, 0).unwrap().len(), 1);
+        assert_eq!(s.recent_alerts(5, false, 0, "").unwrap().len(), 2);
+        assert_eq!(s.recent_alerts(5, true, 0, "").unwrap().len(), 1);
         assert_eq!(s.unread_alerts(), 2);
         s.mark_alerts_read().unwrap();
         assert_eq!(s.unread_alerts(), 0);
+    }
+
+    #[test]
+    fn alert_search_reaches_past_limit() {
+        let s = Storage::open_memory().unwrap();
+        s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: "Needle-OLD".into() })).unwrap();
+        for i in 0..20 {
+            s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: format!("filler {i}") })).unwrap();
+        }
+        assert!(!s.recent_alerts(5, true, 0, "").unwrap().iter().any(|a| a.alert.message == "Needle-OLD"));
+        let hit = s.recent_alerts(5, true, 0, "needle-old").unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].alert.message, "Needle-OLD");
     }
 
     #[test]

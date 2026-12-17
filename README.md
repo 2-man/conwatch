@@ -4,10 +4,10 @@ Lekki, otwartoźródłowy monitor sieci dla Windows (macOS w planach), inspirowa
 koncepcją narzędzi typu GlassWire: kto łączy się z siecią, dokąd i ile danych
 wysyła. Modułowy – użytkownicy mogą pisać własne moduły.
 
-> Status: **wczesny etap (v0.1)**. Działa monitor połączeń per proces w CLI.
+> Status: **v0.2** — działa monitor, panel (5 zakładek), zapora per aplikacja i kierunek, mapa świata, moduły.
 > Pełny plan: [docs/PLAN.md](docs/PLAN.md).
 
-## Wygląd i zakładki (v0.4)
+## Wygląd i zakładki
 
 Interfejs wzorowany na koncepcji GlassWire (własna implementacja, bez jego zasobów):
 **Traffic** (wykres z zakresami 5 min – 30 dni, podział na aplikacje / hosty / typy ruchu / kraje, licznik, WAN vs LAN),
@@ -18,7 +18,7 @@ Interfejs wzorowany na koncepcji GlassWire (własna implementacja, bez jego zaso
 Widok **mapy świata** (kolor i kółka wg ruchu do kraju, przybliżanie, przesuwanie, podpowiedzi), **ikony aplikacji** pobierane z plików .exe (z awatarem jako zapasem) i **flagi krajów**.
 Brak jeszcze: GPU w zakładce System, ikon aplikacji na macOS.
 
-## Funkcje (v0.3)
+## Funkcje
 
 - **Aplikacja desktopowa** (`conwatch-app`): natywne okno + ikona w zasobniku z prędkością na żywo; zamknięcie okna chowa je do zasobnika.
 - **Ruch per aplikacja** (zakładka Usage): przez ETW, wymaga uruchomienia jako Administrator; bez tego panel działa, ale bez tej tabeli.
