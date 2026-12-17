@@ -580,7 +580,8 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             // Active applications (live connections).
             let mut by_app: HashMap<String, Vec<&Connection>> = HashMap::new();
             for c in s.conns.iter().filter(|c| c.proto == Proto::Tcp && !c.remote_addr.is_loopback()) {
-                by_app.entry(c.process.to_lowercase()).or_default().push(c);
+                // Identity is the executable path (two different "app.exe" stay separate); name only as fallback.
+                by_app.entry(c.exe.clone().unwrap_or_else(|| c.process.clone()).to_lowercase()).or_default().push(c);
             }
             let find_block = |exe: &str| s.blocked.iter().find(|b| b.exe.eq_ignore_ascii_case(exe)).cloned();
             for (key, conns) in &by_app {
@@ -606,7 +607,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             }
             // Blocked applications that are not active right now.
             for b in &s.blocked {
-                let key = process_stem(&b.exe).to_lowercase();
+                let key = b.exe.to_lowercase();
                 apps.entry(key).or_insert_with(|| {
                     json!({"name": process_stem(&b.exe), "exe": b.exe, "active": false, "in_blocked": b.inbound, "out_blocked": b.outbound,
                            "hosts": [], "rx": 0, "tx": 0, "spark": [], "protected": is_protected(&b.exe)})
