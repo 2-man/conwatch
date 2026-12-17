@@ -488,22 +488,19 @@ function renderAlerts(){const d=S.al;if(!d)return;const groups=new Map();for(con
   return `<div class="alert ${a.read?'':'unread'}"><span class="dot"></span><span class="tagnew ${m?'':a.level}">${m?'NEW':a.level==='critical'?'!':a.level==='warning'?'!':'i'}</span><div class="msg"><span class="app">${body}</span><div class="alact">${a.exe&&a.source==='auto-block'?`<a href="#" data-allowexe="${esc(a.exe)}" title="${esc(a.exe)}">Allow this app</a> `:''}${a.exe?`<a href="#" data-blockexe="${esc(a.exe)}" data-prot="${a.protected?1:0}" title="${esc(a.exe)}">Block this app</a>`:'<span class="mut" title="This alert was recorded without the program path">path unknown</span> '}<a href="#" data-mute="${esc(a.source)}">Mute “${esc(a.source)}”</a></div></div><div class="when"><div class="mut">${m?'First network activity':esc(a.source)}</div>${when}</div></div>`}).join('')}</div>`).join('')||'<div class="empty" style="padding:30px 0;text-align:center">No alerts in this period</div>')+(d.has_more?'<div style="text-align:center;padding:12px"><button class="pill" id="alMore">Load more</button></div>':'')}
 async function pollAlerts(more){const key=`filter=${$('#alFilter').value}&range=${$('#alRange').value}&q=${encodeURIComponent($('#alSearch').value)}`,same=S.al&&S.alKey===key,loaded=same?S.al.alerts.length:0,seq=S.alSeq=(S.alSeq||0)+1;
  /* "Load more" asks for the next page; a normal refresh re-reads everything already shown (so read marks, new alerts and paging stay consistent) */
- const off=more&&same?loaded:0,limit=more?200:Math.min(2000,Math.max(200,loaded));
- const d=await get(`/api/alerts?${key}&offset=${off}&limit=${limit}`);if(seq!==S.alSeq)return;
- if(off){
-  const seen=new Set(S.al.alerts.map(a=>a.id));
-  d.alerts=S.al.alerts.concat(d.alerts.filter(a=>!seen.has(a.id)))
- }else if(!more&&same&&loaded>limit){
-  /* Refresh the entire visible range in bounded pages. New rows can shift the boundary. */
-  const seen=new Set(d.alerts.map(a=>a.id));let offset=d.alerts.length;
-  while(d.has_more&&offset<loaded){
-   const next=await get('/api/alerts?'+key+'&offset='+offset+'&limit='+Math.min(2000,loaded-offset));
-   if(seq!==S.alSeq)return;
-   if(!next.alerts.length){d.has_more=false;break}
-   for(const a of next.alerts)if(!seen.has(a.id)){seen.add(a.id);d.alerts.push(a)}
-   offset+=next.alerts.length;d.has_more=next.has_more
-  }
- }
+ const append=more===true&&same&&loaded>0, target=append?200:Math.max(200,loaded);
+ const previous=append?S.al.alerts:[], alerts=previous.slice(),seen=new Set(alerts.map(a=>a.id));
+ const request=(limit,last)=>get('/api/alerts?'+key+'&limit='+limit+(last?'&before_ts='+last.ts+'&before_id='+last.id:''));
+ let last=alerts[alerts.length-1],d;
+ do{
+  d=await request(Math.min(2000,target-(alerts.length-previous.length)),last);
+  if(seq!==S.alSeq||!d||!Array.isArray(d.alerts))return;
+  const count=alerts.length;
+  for(const a of d.alerts)if(!seen.has(a.id)){seen.add(a.id);alerts.push(a)}
+  if(alerts.length===count)break;
+  last=alerts[alerts.length-1]
+ }while(d.has_more&&alerts.length-previous.length<target);
+ d.alerts=alerts;
  S.al=d;S.alKey=key;renderAlerts()}
 ['alFilter','alRange'].forEach(i=>$('#'+i).onchange=pollAlerts);$('#alSearch').oninput=()=>{clearTimeout(S.st);S.st=setTimeout(pollAlerts,250)};
 document.addEventListener('click',async e=>{const al=e.target.closest('[data-allowexe]');if(al){e.preventDefault();const exe=al.dataset.allowexe;if(!await confirmBox('Allow network access for:\n'+exe+'\nThe ConWatch block rules for this file are removed.'))return;const r=await post('/api/firewall',{exe,dir:'both',blocked:false});toast(r.error?r.error:'Allowed');return}

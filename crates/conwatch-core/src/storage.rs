@@ -562,15 +562,21 @@ impl Storage {
     /// case-insensitive (Unicode-aware) substring of source or message; it is applied before
     /// paging, so old matches are found. Returns the page and whether more matches exist.
     pub fn alerts_page(&self, limit: usize, offset: usize, important_only: bool, since: i64, needle: &str) -> Result<(Vec<AlertRow>, bool), String> {
+        self.alerts_page_before(limit, offset, important_only, since, needle, None)
+    }
+
+    /// Keep a page boundary stable when new alerts arrive. Equal timestamps are ordered by rowid.
+    pub fn alerts_page_before(&self, limit: usize, offset: usize, important_only: bool, since: i64, needle: &str, before: Option<(i64, i64)>) -> Result<(Vec<AlertRow>, bool), String> {
+        let (ts, id) = before.unwrap_or((i64::MAX, i64::MAX));
         let sql = if important_only {
-            "SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 AND level != 'info' ORDER BY ts DESC, rowid DESC"
+            "SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 AND (ts,rowid)<(?2,?3) AND level != 'info' ORDER BY ts DESC, rowid DESC"
         } else {
-            "SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 ORDER BY ts DESC, rowid DESC"
+            "SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 AND (ts,rowid)<(?2,?3) ORDER BY ts DESC, rowid DESC"
         };
         let needle = needle.to_lowercase();
         let mut st = self.db.prepare(sql).map_err(|e| e.to_string())?;
         let rows = st
-            .query_map(params![since], |r| {
+            .query_map(params![since, ts, id], |r| {
                 let lvl: String = r.get(2)?;
                 let level = match lvl.as_str() {
                     "critical" => AlertLevel::Critical,
@@ -1009,6 +1015,26 @@ mod tests {
         let n: i64 = s.db.query_row("SELECT COUNT(*) FROM traffic", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 5);
         assert_eq!(s.usage_since(now_secs() - 5 * 86400).unwrap().0, 5010);
+    }
+
+    #[test]
+    fn alerts_cursor_survives_new_rows_with_equal_timestamps() {
+        let s = Storage::open_memory().unwrap();
+        let add = |ts| {
+            s.record_at(ts, &Event::Alert(Alert { level: AlertLevel::Warning, source: "test".into(), message: "match".into(), exe: None })).unwrap();
+        };
+        for ts in [10, 11, 11, 12] {
+            add(ts);
+        }
+        let (first, more) = s.alerts_page(2, 0, true, 10, "MATCH").unwrap();
+        assert!(more);
+        assert_eq!((first[0].id, first[1].id), (4, 3));
+        let cursor = (first[1].ts, first[1].id);
+        add(11);
+        add(13);
+        let (second, more) = s.alerts_page_before(2, 0, true, 10, "MATCH", Some(cursor)).unwrap();
+        assert_eq!(second.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2, 1]);
+        assert!(!more);
     }
 
     #[test]

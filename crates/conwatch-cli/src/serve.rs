@@ -135,6 +135,10 @@ pub fn start(port: u16) -> Result<String, String> {
         let mut s = state.lock().unwrap();
         s.fw_error = Some("not read yet".into());
         s.settings = Settings::load(&settings_path());
+        // The dashboard can change the selected interface before the first periodic budget check.
+        if let Err(e) = import_initial_budget(&store.lock().unwrap(), &s.settings, now_secs()) {
+            note_write_error(&format!("initial budget migration: {e}"));
+        }
         s.spike_bps.store(s.settings.spike_mb_s as u64 * 1024 * 1024, Ordering::Relaxed);
         s.new_app_alerts.store(s.settings.alert_new_apps, Ordering::Relaxed);
         s.geo = Geo::open(&data_dir().join("GeoLite2-Country.mmdb")).or_else(|| Geo::open(&data_dir().join("dbip-country-lite.mmdb")));
@@ -484,7 +488,7 @@ fn note_lost_batch(b: &Batch) {
 }
 
 // 09246d7 stored the exact key. Older releases only knew the cycle, so associate
-// that format once with the budget active at the first check after the upgrade.
+// that format once with the budget active when the upgrade starts.
 fn legacy_budget_entry(raw: &str, start: i64, current_key: &str) -> Option<(String, u8)> {
     let (key, level) = if let Some((key, level)) = raw.rsplit_once('#') {
         let mut fields = key.splitn(3, '|');
@@ -502,6 +506,21 @@ fn legacy_budget_entry(raw: &str, start: i64, current_key: &str) -> Option<(Stri
     };
     let n = level.parse::<u8>().ok()?;
     (n <= 2).then(|| (key.to_owned(), n))
+}
+
+// Bind the cycle-only format to the settings loaded from disk before serving API requests.
+// Keep the collector's normal import as a fallback for disabled budgets or a failed write.
+fn import_initial_budget(store: &Storage, settings: &Settings, now: i64) -> Result<(), String> {
+    if settings.budget_gb == 0 || store.kv_get("budget_levels").is_some_and(|s| !s.is_empty()) {
+        return Ok(());
+    }
+    let Some(raw) = store.kv_get("budget_state") else { return Ok(()) };
+    let start = conwatch_core::budget::cycle_start(now, settings.budget_day);
+    let current = format!("{start}|{}|{}", settings.budget_gb, settings.budget_iface);
+    if let Some((key, level)) = legacy_budget_entry(&raw, start, &current) {
+        store.write_batch(&[], &[], &[], &[("budget_levels".into(), format!("{key}#{level}"))])?;
+    }
+    Ok(())
 }
 
 fn collector(state: Shared, store: Store) {
@@ -1561,7 +1580,8 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1_000_000);
             // A refresh may ask for everything already shown (up to 2000), so loaded pages are not cut back.
             let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 2000);
-            let (rows, has_more) = store.lock().unwrap().alerts_page(limit, offset, important, since, &needle).unwrap_or_default();
+            let before = q.get("before_ts").and_then(|v| v.parse::<i64>().ok()).zip(q.get("before_id").and_then(|v| v.parse::<i64>().ok()));
+            let (rows, has_more) = store.lock().unwrap().alerts_page_before(limit, offset, important, since, &needle, before).unwrap_or_default();
             let s = state.lock().unwrap();
             let items: Vec<Value> = rows
                 .into_iter()
@@ -1720,6 +1740,20 @@ fn elevate() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_budget_key_is_bound_before_the_dashboard_can_change_interfaces() {
+        let db = Storage::open_memory().unwrap();
+        let now = 1_700_000_000;
+        let start = conwatch_core::budget::cycle_start(now, 1);
+        let mut s = Settings { budget_day: 1, budget_gb: 1, budget_iface: "A".into(), ..Settings::default() };
+        db.kv_set("budget_state", &format!("{start}:1"));
+        import_initial_budget(&db, &s, now).unwrap();
+        assert_eq!(db.kv_get("budget_levels"), Some(format!("{start}|1|A#1")));
+        s.budget_iface = "B".into();
+        import_initial_budget(&db, &s, now).unwrap();
+        assert_eq!(db.kv_get("budget_levels"), Some(format!("{start}|1|A#1")));
+    }
 
     #[test]
     fn legacy_budget_preserves_the_original_limit_and_interface() {
