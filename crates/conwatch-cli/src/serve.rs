@@ -106,6 +106,18 @@ fn is_protected(exe: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Settings as the dashboard needs them: profiles reduced to their size (the full lists are large and are
+/// only ever read through the profile endpoints), module approvals left out.
+fn settings_for_ui(s: &Settings) -> Value {
+    let mut v = serde_json::to_value(s).unwrap_or(Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        let counts: serde_json::Map<String, Value> = s.profiles.iter().map(|(n, r)| (n.clone(), json!({"count": r.len()}))).collect();
+        o.insert("profiles".into(), Value::Object(counts));
+        o.remove("trusted_modules");
+    }
+    v
+}
+
 /// Bind the dashboard, start background collection and serving threads, return immediately.
 pub fn start(port: u16) -> Result<String, String> {
     let server = Server::http(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
@@ -128,7 +140,7 @@ pub fn start(port: u16) -> Result<String, String> {
         // netsh is slow (seconds): keep it off the sampling loop.
         let state = state.clone();
         thread::spawn(move || loop {
-            let b = firewall::try_blocked();
+            let b = read_rules_locked();
             {
                 let mut s = state.lock().unwrap();
                 match b {
@@ -232,6 +244,11 @@ fn read_rules_locked() -> Result<Vec<Blocked>, String> {
     firewall::try_blocked()
 }
 
+fn block_locked(exe: &str) -> Result<(), String> {
+    let _fw = fw_guard();
+    firewall::block(exe)
+}
+
 fn fw_guard() -> std::sync::MutexGuard<'static, ()> {
     FW_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -245,24 +262,50 @@ enum Rollback {
     Differs(Vec<String>),
 }
 
-/// Apply the changes, verify by reading the rules back, and undo everything on any failure.
-/// The rollback is itself verified by a final read; Err = (errors, rollback result).
-fn apply_changes(changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<String>, Rollback)> {
-    let run = |c: &Change| if c.block { firewall::block_dir(&c.exe, c.dir) } else { firewall::unblock_dir(&c.exe, c.dir) };
+/// The firewall as the profile code sees it (a fake one is used in tests).
+trait Fw {
+    fn read(&self) -> Result<Vec<Blocked>, String>;
+    fn set(&self, c: &Change) -> Result<(), String>;
+}
+
+struct RealFw;
+
+impl Fw for RealFw {
+    fn read(&self) -> Result<Vec<Blocked>, String> {
+        firewall::try_blocked()
+    }
+    fn set(&self, c: &Change) -> Result<(), String> {
+        if c.block {
+            firewall::block_dir(&c.exe, c.dir)
+        } else {
+            firewall::unblock_dir(&c.exe, c.dir)
+        }
+    }
+}
+
+fn is_on(rules: &[Blocked], exe: &str, dir: Dir) -> bool {
+    rules.iter().any(|b| b.exe.eq_ignore_ascii_case(exe) && if dir == Dir::In { b.inbound } else { b.outbound })
+}
+
+/// Apply the changes, verify by reading the rules back, and on any failure undo ONLY the exe/direction pairs
+/// this operation touched (other rules, e.g. an automatic block made meanwhile, are left alone). The rollback
+/// is itself verified by a final read; Err = (errors, rollback result).
+fn apply_changes(fw: &dyn Fw, changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<String>, Rollback)> {
     let mut errors: Vec<String> = Vec::new();
+    let mut attempted: Vec<&Change> = Vec::new();
     for c in changes {
-        if let Err(e) = run(c) {
+        attempted.push(c);
+        if let Err(e) = fw.set(c) {
             errors.push(format!("{} ({}): {e}", c.exe, c.dir.tag()));
             break;
         }
     }
     if errors.is_empty() {
-        match firewall::try_blocked() {
+        match fw.read() {
             Err(e) => errors.push(format!("could not verify the result: {e}")),
             Ok(now) => {
                 for c in changes {
-                    let on = now.iter().any(|b| b.exe.eq_ignore_ascii_case(&c.exe) && if c.dir == Dir::In { b.inbound } else { b.outbound });
-                    if on != c.block {
+                    if is_on(&now, &c.exe, c.dir) != c.block {
                         errors.push(format!("{} ({}) was not {}", c.exe, c.dir.tag(), if c.block { "blocked" } else { "allowed" }));
                     }
                 }
@@ -272,28 +315,34 @@ fn apply_changes(changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<Stri
     if errors.is_empty() {
         return Ok(());
     }
-    Err((errors, rollback(before, &run)))
+    Err((errors, rollback(fw, &attempted, before)))
 }
 
-/// Try every step needed to get back to `before` (not stopping at the first failure), then read the
-/// rules again and report anything that still differs.
-fn rollback(before: &[Blocked], run: &dyn Fn(&Change) -> Result<(), String>) -> Rollback {
-    let want: Vec<ProfileRule> = before.iter().map(|b| ProfileRule { exe: b.exe.clone(), inbound: b.inbound, outbound: b.outbound }).collect();
+/// Put every touched pair back to its state in `before` (not stopping at the first failure), then read
+/// again and report each touched pair that still differs.
+fn rollback(fw: &dyn Fw, touched: &[&Change], before: &[Blocked]) -> Rollback {
     let mut problems: Vec<String> = Vec::new();
-    match firewall::try_blocked() {
+    match fw.read() {
         Ok(now) => {
-            for c in plan_profile_raw(&want, &now) {
-                if let Err(e) = run(&c) {
-                    problems.push(format!("{} ({}): {e}", c.exe, c.dir.tag()));
+            for c in touched {
+                let orig = is_on(before, &c.exe, c.dir);
+                if is_on(&now, &c.exe, c.dir) != orig {
+                    let undo = Change { exe: c.exe.clone(), dir: c.dir, block: orig };
+                    if let Err(e) = fw.set(&undo) {
+                        problems.push(format!("{} ({}): {e}", c.exe, c.dir.tag()));
+                    }
                 }
             }
         }
         Err(e) => problems.push(format!("could not read the rules to undo: {e}")),
     }
-    match firewall::try_blocked() {
+    match fw.read() {
         Ok(now) => {
-            for c in plan_profile_raw(&want, &now) {
-                problems.push(format!("{} ({}) is still {}", c.exe, c.dir.tag(), if c.block { "allowed" } else { "blocked" }));
+            for c in touched {
+                let orig = is_on(before, &c.exe, c.dir);
+                if is_on(&now, &c.exe, c.dir) != orig {
+                    problems.push(format!("{} ({}) is still {}", c.exe, c.dir.tag(), if orig { "allowed" } else { "blocked" }));
+                }
             }
         }
         Err(e) => problems.push(format!("final state unknown: {e}")),
@@ -305,20 +354,6 @@ fn rollback(before: &[Blocked], run: &dyn Fn(&Change) -> Result<(), String>) -> 
     } else {
         Rollback::Differs(problems)
     }
-}
-
-/// Like `plan_profile` but also re-blocks protected files (used only to restore a previous state).
-fn plan_profile_raw(want: &[ProfileRule], cur: &[Blocked]) -> Vec<Change> {
-    let mut out = plan_profile(want, cur);
-    for r in want {
-        for (dir, on) in [(Dir::Out, r.outbound), (Dir::In, r.inbound)] {
-            let have = cur.iter().any(|b| b.exe.eq_ignore_ascii_case(&r.exe) && if dir == Dir::In { b.inbound } else { b.outbound });
-            if on && !have && is_protected(&r.exe) {
-                out.push(Change { exe: r.exe.clone(), dir, block: true });
-            }
-        }
-    }
-    out
 }
 
 /// Store (Some) or remove (None) a profile; the settings file is written before memory changes.
@@ -376,11 +411,33 @@ fn note_write_error(e: &str) {
     eprintln!("database write failed: {e}");
 }
 
+static DB_LOST_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DB_LOST_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUDGET_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask the collector to write everything it still holds in memory and wait (at most 5 s) for the database
+/// to have it. Call before the process exits (e.g. from the tray's Quit).
+pub fn shutdown_flush() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    for _ in 0..50 {
+        if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 struct Batch {
     flows: Vec<(i64, Row)>,
     events: Vec<(i64, Event)>,
     ifaces: Vec<conwatch_core::storage::IfaceBatch>,
+    /// State committed atomically with the batch (budget alert level).
+    kv: Vec<(String, String)>,
     prune_days: Option<i64>,
+    /// Signalled once this batch has been processed (used by the shutdown flush).
+    done: Option<std::sync::mpsc::Sender<()>>,
 }
 
 fn collector(state: Shared, store: Store) {
@@ -410,27 +467,49 @@ fn collector(state: Shared, store: Store) {
     let mut etw_seen: HashSet<String> = HashSet::new();
     let started = std::time::Instant::now();
     let mut pending_flows: Vec<(i64, Row)> = Vec::new();
-    let mut iface_acc: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut iface_last_flush = now_secs();
+    // Per-interface bytes by (minute of the sample, interface); written every 30 s and at minute changes.
+    let mut iface_acc: HashMap<(i64, String), (u64, u64)> = HashMap::new();
+    let mut iface_last_flush = std::time::Instant::now();
     let writer = {
         // Bounded queue: if the disk stalls we count dropped ticks instead of growing without limit.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(256);
         let store = store.clone();
         thread::spawn(move || {
             for b in rx {
-                let st = store.lock().unwrap();
                 let flows: Vec<Flow> = b
                     .flows
                     .iter()
                     .map(|(m, (a, x, ip, p, u, rx, tx, lan))| Flow { minute: *m, app: a, exe: x, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
                     .collect();
-                if let Err(e) = st.write_batch(&flows, &b.events, &b.ifaces) {
-                    note_write_error(&e);
+                // A failed transaction is retried (the data is still in memory); only after three failures is
+                // the batch given up, and then it is counted as lost.
+                for attempt in 1..=3 {
+                    let res = store.lock().unwrap().write_batch(&flows, &b.events, &b.ifaces, &b.kv);
+                    match res {
+                        Ok(()) => break,
+                        Err(e) => {
+                            note_write_error(&e);
+                            if attempt == 3 {
+                                DB_LOST_BATCHES.fetch_add(1, Ordering::Relaxed);
+                                let samples = b.events.iter().filter(|(_, e)| matches!(e, Event::TrafficSample { .. })).count();
+                                DB_LOST_SAMPLES.fetch_add(samples as u64, Ordering::Relaxed);
+                                if !b.kv.is_empty() {
+                                    // The alert level was not saved: reload it from the database.
+                                    BUDGET_RESET.store(true, Ordering::Relaxed);
+                                }
+                            } else {
+                                thread::sleep(Duration::from_millis(800));
+                            }
+                        }
+                    }
                 }
                 if let Some(days) = b.prune_days {
-                    if let Err(e) = st.prune(days) {
+                    if let Err(e) = store.lock().unwrap().prune(days) {
                         note_write_error(&format!("prune: {e}"));
                     }
+                }
+                if let Some(d) = b.done {
+                    let _ = d.send(());
                 }
             }
         });
@@ -450,16 +529,24 @@ fn collector(state: Shared, store: Store) {
     let mut lan_primed = store.lock().unwrap().devices().map(|d| !d.is_empty()).unwrap_or(false);
     let mut tick = 0u64;
     let mut last_drain = std::time::Instant::now();
-    // Budget alert level already raised in this cycle; persisted so a restart does not repeat it.
-    // Keyed by cycle start, limit and interface: another interface or limit is a different budget.
-    let mut budget_state: (String, u8) = store
-        .lock()
-        .unwrap()
-        .kv_get("budget_state")
-        .and_then(|v| v.rsplit_once('#').and_then(|(a, b)| Some((a.to_string(), b.parse().ok()?))))
-        .unwrap_or((String::new(), 0));
+    // Budget alert level already raised, per (cycle start | limit | interface), persisted together with the alert
+    // so a restart does not repeat it and a lost write is not mistaken for a sent warning.
+    let load_levels = |store: &Store| -> HashMap<String, u8> {
+        store
+            .lock()
+            .unwrap()
+            .kv_get("budget_levels")
+            .map(|v| v.lines().filter_map(|l| l.rsplit_once('#').and_then(|(k, n)| Some((k.to_string(), n.parse().ok()?)))).collect())
+            .unwrap_or_default()
+    };
+    let mut budget_levels = load_levels(&store);
+    let mut budget_kv: Vec<(String, String)> = Vec::new();
     loop {
         thread::sleep(Duration::from_secs(1));
+        let final_flush = SHUTDOWN.load(Ordering::SeqCst);
+        if BUDGET_RESET.swap(false, Ordering::Relaxed) {
+            budget_levels = load_levels(&store);
+        }
         let mut events = mon.poll().unwrap_or_default();
         // Per-flow bytes from ETW -> per-minute rows and per-app rates.
         let mut rates: HashMap<String, (u64, u64)> = HashMap::new();
@@ -577,7 +664,7 @@ fn collector(state: Shared, store: Store) {
                     if is_protected(exe) {
                         continue;
                     }
-                    let (level, msg) = match firewall::block(exe) {
+                    let (level, msg) = match block_locked(exe) {
                         Ok(()) => (AlertLevel::Warning, format!("Automatically blocked new application: {process}")),
                         Err(e) => (AlertLevel::Critical, format!("Could not block {process}: {e}")),
                     };
@@ -599,7 +686,7 @@ fn collector(state: Shared, store: Store) {
                 let limit = limit_gb as u64 * 1_000_000_000;
                 let level: u8 = if used >= limit { 2 } else if used * 10 >= limit * 8 { 1 } else { 0 };
                 let key = format!("{start}|{limit_gb}|{iface}");
-                let prev = if budget_state.0 == key { budget_state.1 } else { 0 };
+                let prev = budget_levels.get(&key).copied().unwrap_or(0);
                 if level > prev {
                     let (lvl, msg) = if level == 2 {
                         (AlertLevel::Critical, format!("Data budget reached: {:.1} GB of {} GB used this cycle", used as f64 / 1e9, limit_gb))
@@ -608,11 +695,13 @@ fn collector(state: Shared, store: Store) {
                     };
                     all.push(Event::Alert(Alert { level: lvl, source: "data-budget".into(), message: msg, exe: None }));
                 }
-                let next = (key, level.max(prev));
-                if next != budget_state {
-                    store.lock().unwrap().kv_set("budget_state", &format!("{}#{}", next.0, next.1));
+                if level > prev {
+                    budget_levels.insert(key, level);
+                    // Only the current cycle's levels are kept; they are saved in the same transaction as the alert.
+                    budget_levels.retain(|k, _| k.starts_with(&format!("{start}|")));
+                    let text: Vec<String> = budget_levels.iter().map(|(k, n)| format!("{k}#{n}")).collect();
+                    budget_kv.push(("budget_levels".into(), text.join("\n")));
                 }
-                budget_state = next;
             }
         }
 
@@ -665,24 +754,47 @@ fn collector(state: Shared, store: Store) {
         // for a report that happens to hold the database.
         let stamp = now_secs();
         let prune_days = if tick.is_multiple_of(3600) { Some(state.lock().unwrap().settings.retention_days as i64) } else { None };
-        if !pending_flows.is_empty() || !all.is_empty() || prune_days.is_some() {
-            // Per-interface bytes are summed in memory and written every 30 s or when the minute changes.
-            for (n, r, t) in traffic.ifaces() {
-                let e = iface_acc.entry(n.clone()).or_insert((0, 0));
-                e.0 += r;
-                e.1 += t;
+        for (n, r, t) in traffic.ifaces() {
+            let e = iface_acc.entry((stamp / 60 * 60, n.clone())).or_insert((0, 0));
+            e.0 += r;
+            e.1 += t;
+        }
+        let this_minute = stamp / 60 * 60;
+        let mut ifaces: Vec<conwatch_core::storage::IfaceBatch> = Vec::new();
+        if final_flush || iface_last_flush.elapsed() >= Duration::from_secs(30) || iface_acc.keys().any(|(m, _)| *m < this_minute) {
+            let mut by_min: std::collections::BTreeMap<i64, Vec<(String, u64, u64)>> = Default::default();
+            for ((m, n), (r, t)) in iface_acc.drain() {
+                by_min.entry(m).or_default().push((n, r, t));
             }
-            let mut ifaces = Vec::new();
-            if !iface_acc.is_empty() && (stamp % 30 == 0 || stamp / 60 != iface_last_flush / 60) {
-                ifaces.push((stamp - 1, iface_acc.drain().map(|(n, (r, t))| (n, r, t)).collect()));
-                iface_last_flush = stamp;
-            }
-            let batch = Batch { flows: std::mem::take(&mut pending_flows), events: all.into_iter().map(|e| (stamp, e)).collect(), ifaces, prune_days };
-            if let Err(e) = writer.try_send(batch) {
+            ifaces = by_min.into_iter().collect();
+            iface_last_flush = std::time::Instant::now();
+        }
+        if !pending_flows.is_empty() || !all.is_empty() || prune_days.is_some() || !ifaces.is_empty() || !budget_kv.is_empty() || final_flush {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let batch = Batch {
+                flows: std::mem::take(&mut pending_flows),
+                events: all.into_iter().map(|e| (stamp, e)).collect(),
+                ifaces,
+                kv: std::mem::take(&mut budget_kv),
+                prune_days,
+                done: if final_flush { Some(done_tx) } else { None },
+            };
+            if final_flush {
+                // Blocking send: at shutdown we wait for the queue instead of dropping.
+                let _ = writer.send(batch);
+                let _ = done_rx.recv_timeout(Duration::from_secs(4));
+            } else if let Err(e) = writer.try_send(batch) {
                 // Queue full (disk stalled) or writer gone: the tick is lost, and we say so.
                 DB_DROPPED.fetch_add(1, Ordering::Relaxed);
+                DB_LOST_BATCHES.fetch_add(1, Ordering::Relaxed);
+                DB_LOST_SAMPLES.fetch_add(1, Ordering::Relaxed);
                 note_write_error(&format!("write queue unavailable: {e}"));
+                BUDGET_RESET.store(true, Ordering::Relaxed);
             }
+        }
+        if final_flush {
+            SHUTDOWN_DONE.store(true, Ordering::SeqCst);
+            return;
         }
 
         // CPU/memory/disk history is only for the System view: while nobody has looked at the dashboard
@@ -925,7 +1037,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             json_resp(
                 json!({
                     "version": env!("CARGO_PKG_VERSION"),
-                    "settings": s.settings,
+                    "settings": settings_for_ui(&s.settings),
                     "procnet_error": s.procnet_error,
                     "geo": s.geo.is_some(),
                     "modules": s.modules,
@@ -1235,7 +1347,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let start = conwatch_core::budget::cycle_start(now_secs(), day);
             let (rx, tx) = budget_usage(store, &iface, start);
             let next = conwatch_core::budget::cycle_start(start + 32 * 86400, day);
-            let first = store.lock().unwrap().first_minute_since(start);
+            let first = if iface.is_empty() { store.lock().unwrap().first_minute_since(start) } else { store.lock().unwrap().first_iface_minute_since(&iface, start) };
             json_resp(json!({"limit_gb": limit_gb, "cycle_start": start, "cycle_end": next, "iface": iface, "first_ts": first, "used": rx + tx, "rx": rx, "tx": tx}), 200)
         }
         (Method::Get, "/api/ifaces") => {
@@ -1258,7 +1370,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json!({
                     "storage": st, "etw": s.procnet_error.is_none(), "etw_error": s.procnet_error,
                     "geo_updated": geo_date, "modules": s.modules.len(), "resolver_on": s.settings.reverse_dns,
-                    "modules_dropped": conwatch_core::external::dropped_events(), "db_dropped": DB_DROPPED.load(Ordering::Relaxed), "db_errors": DB_ERRORS.load(Ordering::Relaxed), "db_last_error": DB_LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
+                    "modules_dropped": conwatch_core::external::dropped_events(), "db_dropped": DB_DROPPED.load(Ordering::Relaxed), "db_lost_batches": DB_LOST_BATCHES.load(Ordering::Relaxed), "db_lost_samples": DB_LOST_SAMPLES.load(Ordering::Relaxed), "db_errors": DB_ERRORS.load(Ordering::Relaxed), "db_last_error": DB_LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
                 }),
                 200,
             )
@@ -1335,7 +1447,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                         } else if b["plan_id"].as_str() != Some(plan_id.as_str()) {
                             json_resp(json!({"error": "the firewall changed since the preview; preview again", "changes": view, "plan_id": plan_id}), 409)
                         } else {
-                            let result = apply_changes(&changes, &cur);
+                            let result = apply_changes(&RealFw, &changes, &cur);
                             if let Ok(nb) = firewall::try_blocked() {
                                 state.lock().unwrap().blocked = nb;
                             }
@@ -1360,7 +1472,9 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let since = if range >= 31 * 86400 { 0 } else { now_secs() - range };
             let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
             let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1_000_000);
-            let (rows, has_more) = store.lock().unwrap().alerts_page(200, offset, important, since, &needle).unwrap_or_default();
+            // A refresh may ask for everything already shown (up to 2000), so loaded pages are not cut back.
+            let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 2000);
+            let (rows, has_more) = store.lock().unwrap().alerts_page(limit, offset, important, since, &needle).unwrap_or_default();
             let s = state.lock().unwrap();
             let items: Vec<Value> = rows
                 .into_iter()
@@ -1428,15 +1542,25 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 let _ = req.respond(json_resp(json!({"error": "invalid or oversized request body (limit 256 KiB)"}), 400));
                 return;
             }
-            match serde_json::from_value::<Settings>(body) {
+            // A patch: only the fields present are changed, everything else keeps its current value, so
+            // two open dashboards (or a stale form) cannot overwrite each other's unrelated settings.
+            let Value::Object(patch) = body else {
+                let _ = req.respond(json_resp(json!({"error": "settings must be a JSON object"}), 400));
+                return;
+            };
+            let mut s = state.lock().unwrap();
+            let mut merged = serde_json::to_value(&s.settings).unwrap_or(Value::Null);
+            if let Some(o) = merged.as_object_mut() {
+                for (k, v) in patch {
+                    // Profiles and module approvals have their own endpoints.
+                    if k != "profiles" && k != "trusted_modules" {
+                        o.insert(k, v);
+                    }
+                }
+            }
+            match serde_json::from_value::<Settings>(merged) {
                 Err(e) => json_resp(json!({"error": e.to_string()}), 400),
-                Ok(mut new) => {
-                    // One lock for the whole read-modify-write-save, so profile/module/settings saves
-                    // cannot overwrite each other with an older copy.
-                    let mut s = state.lock().unwrap();
-                    // Profiles are edited only through /api/profiles, module approval through its own endpoint.
-                    new.profiles = s.settings.profiles.clone();
-                    new.trusted_modules = s.settings.trusted_modules.clone();
+                Ok(new) => {
                     let new = new.sanitized();
                     // Persist first; only a successful save changes the running settings.
                     match new.save(&settings_path()) {
@@ -1503,6 +1627,71 @@ mod tests {
     }
     fn blk(exe: &str, inbound: bool, outbound: bool) -> Blocked {
         Blocked { exe: exe.into(), inbound, outbound }
+    }
+
+    type Hook = Box<dyn FnMut(&mut Vec<Blocked>)>;
+
+    /// In-memory firewall; `on_set` runs before each change (to simulate something happening meanwhile).
+    struct FakeFw {
+        rules: std::cell::RefCell<Vec<Blocked>>,
+        fail_exe: &'static str,
+        refuse_block_of: &'static str,
+        hook: std::cell::RefCell<Option<Hook>>,
+    }
+    impl Fw for FakeFw {
+        fn read(&self) -> Result<Vec<Blocked>, String> {
+            Ok(self.rules.borrow().clone())
+        }
+        fn set(&self, c: &Change) -> Result<(), String> {
+            if let Some(h) = self.hook.borrow_mut().as_mut() {
+                h(&mut self.rules.borrow_mut());
+            }
+            if c.exe.eq_ignore_ascii_case(self.fail_exe) || (c.block && c.exe.eq_ignore_ascii_case(self.refuse_block_of)) {
+                return Err("denied".into());
+            }
+            let mut r = self.rules.borrow_mut();
+            if let Some(b) = r.iter_mut().find(|b| b.exe.eq_ignore_ascii_case(&c.exe)) {
+                if c.dir == Dir::In { b.inbound = c.block } else { b.outbound = c.block }
+            } else if c.block {
+                r.push(Blocked { exe: c.exe.clone(), inbound: c.dir == Dir::In, outbound: c.dir == Dir::Out });
+            }
+            r.retain(|b| b.inbound || b.outbound);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_a_block_made_meanwhile_and_restores_the_rest() {
+        let before = vec![blk("C:\\a.exe", false, true), blk("C:\\b.exe", false, true), blk("C:\\z.exe", false, true)];
+        let fw = FakeFw { rules: std::cell::RefCell::new(before.clone()), fail_exe: "C:\\z.exe", refuse_block_of: "", hook: std::cell::RefCell::new(None) };
+        // While Z is being processed, an automatic block of N appears (both directions).
+        *fw.hook.borrow_mut() = Some(Box::new(|r: &mut Vec<Blocked>| {
+            if !r.iter().any(|b| b.exe == "C:\\n.exe") {
+                r.push(Blocked { exe: "C:\\n.exe".into(), inbound: true, outbound: true });
+            }
+        }));
+        let changes = plan_profile(&[], &before);
+        let res = apply_changes(&fw, &changes, &before);
+        let (errs, rb) = res.unwrap_err();
+        assert!(!errs.is_empty());
+        assert_eq!(rb, Rollback::Restored);
+        let mut now = fw.rules.borrow().clone();
+        now.sort_by(|a, b| a.exe.cmp(&b.exe));
+        assert_eq!(now, vec![blk("C:\\a.exe", false, true), blk("C:\\b.exe", false, true), blk("C:\\n.exe", true, true), blk("C:\\z.exe", false, true)]);
+    }
+
+    #[test]
+    fn rollback_reports_pairs_it_could_not_restore() {
+        let before = vec![blk("C:\\a.exe", false, true), blk("C:\\z.exe", false, true)];
+        // A can be unblocked, Z cannot; and re-blocking A is refused, so the rollback cannot finish.
+        let fw = FakeFw { rules: std::cell::RefCell::new(before.clone()), fail_exe: "C:\\z.exe", refuse_block_of: "C:\\a.exe", hook: std::cell::RefCell::new(None) };
+        let changes = plan_profile(&[], &before);
+        let (errs, rb) = apply_changes(&fw, &changes, &before).unwrap_err();
+        assert!(!errs.is_empty());
+        match rb {
+            Rollback::Differs(p) => assert!(p.iter().any(|x| x.contains("a.exe"))),
+            Rollback::Restored => panic!("a failed restore must not be reported as success"),
+        }
     }
 
     #[test]

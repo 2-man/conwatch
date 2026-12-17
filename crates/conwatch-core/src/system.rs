@@ -29,15 +29,17 @@ pub fn want_gpu(now: i64) {
     WANTED_AT.store(now, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Busiest engine of the busiest GPU, from counter instances like
-/// `pid_12_luid_0x0_0xD7AB_phys_0_eng_0_engtype_3D` with their utilisation. Per GPU (LUID) and engine type the
-/// percentages of all processes add up; the result is the largest such sum, capped to 0..100.
+/// Busiest single engine, from counter instances like `pid_12_luid_0x0_0xD7AB_phys_0_eng_0_engtype_3D`.
+/// Per engine (LUID, physical adapter, engine number) the percentages of all processes add up; the result is
+/// the largest such sum, capped to 0..100. Two engines of one card are never added together.
 pub fn gpu_percent(instances: &[(String, f64)]) -> Option<f32> {
     let mut sums: std::collections::HashMap<(String, String), f64> = Default::default();
     for (name, v) in instances {
         let Some(typ) = name.split("engtype_").nth(1) else { continue };
-        let luid = name.split("luid_").nth(1).and_then(|r| r.split("_phys").next()).unwrap_or("");
-        *sums.entry((luid.to_string(), typ.to_string())).or_default() += v.max(0.0);
+        // One engine = LUID + physical adapter + engine number; processes sharing it add up.
+        let engine = name.split("luid_").nth(1).and_then(|r| r.split("_engtype_").next()).unwrap_or("");
+        let _ = typ;
+        *sums.entry((engine.to_string(), String::new())).or_default() += v.max(0.0);
     }
     sums.values().cloned().fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v)))).map(|v| v.clamp(0.0, 100.0) as f32)
 }
@@ -166,6 +168,8 @@ mod tests {
         ];
         assert_eq!(gpu_percent(&inst), Some(40.0), "two GPUs must not be added together");
         assert_eq!(gpu_percent(&inst[..3]), Some(30.5));
+        let two_engines = vec![i("pid_1_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 45.0), i("pid_1_luid_0x0_0xA_phys_0_eng_3_engtype_3D", 50.0)];
+        assert_eq!(gpu_percent(&two_engines), Some(50.0), "two 3D engines of one card are not summed");
         assert_eq!(gpu_percent(&[i("pid_1_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 250.0)]), Some(100.0));
         assert_eq!(gpu_percent(&[]), None);
     }

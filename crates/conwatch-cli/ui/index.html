@@ -321,7 +321,8 @@ function prepTraffic(){const o=S.ov,step=o.bucket,cur=Math.floor(o.now/step)*ste
  const have=new Set(o.series.map(p=>p[0])),gaps=[],minLen=Math.max(5,step*2);let g0=null;
  for(const p of d){if(!have.has(p[0])){if(g0===null)g0=p[0]}else if(g0!==null){if(p[0]-g0>=minLen)gaps.push([g0,p[0]]);g0=null}}
  if(g0!==null&&cur-step-g0>=minLen)gaps.push([g0,cur]);
- S.sm={step,t:d.map(p=>p[0]+step/2),rx:gaussSmooth(d.map(p=>p[1]),2),tx:gaussSmooth(d.map(p=>p[2]),2),gaps}}
+ const tt=d.map(p=>p[0]+step/2);if(step>=60&&tt.length>1)tt[tt.length-1]=Math.max(tt[tt.length-2]+1,o.now); /* the still-filling bucket ends at 'now', not at its middle */
+ S.sm={step,t:tt,rx:gaussSmooth(d.map(p=>p[1]),2),tx:gaussSmooth(d.map(p=>p[2]),2),gaps}}
 function drawTraffic(){const o=S.ov,m=S.sm;if(!o||!m||!m.t.length||S.tab!=='traffic'||S.view!=='graph')return;const{x,w,h}=setup($('#cv'));
  const padB=26,bottom=h-padB,E=m.t[m.t.length-1];
  // The view edge follows the local clock (a fixed lag behind it), so motion is uniform and independent of when data arrives.
@@ -366,7 +367,7 @@ let lastFrame=0;function frame(ts){requestAnimationFrame(frame);if(ts-lastFrame<
 function gauge(rx,tx){const g=$('#gauge'),tot=rx+tx,r=48,cx=56,cy=56,C=Math.PI*r,fr=tot?rx/tot:1;
  const arc=(f0,f1,col)=>{const a0=Math.PI*(1-f0),a1=Math.PI*(1-f1);const p=a=>[cx+r*Math.cos(a),cy-r*Math.sin(a)];const [x0,y0]=p(a0),[x1,y1]=p(a1);return `<path d="M${x0} ${y0} A${r} ${r} 0 0 1 ${x1} ${y1}" stroke="${col}" stroke-width="8" fill="none" stroke-linecap="butt"/>`};
  g.innerHTML=`<path d="M${cx-r} ${cy} A${r} ${r} 0 0 1 ${cx+r} ${cy}" stroke="${css('--line')}" stroke-width="8" fill="none"/>`+(tot?arc(0,Math.max(fr,.001),css('--rx-line'))+(tx?arc(fr,1,css('--tx-line')):''):'')+`<text x="56" y="56" text-anchor="middle" font-size="14" font-weight="600" fill="${css('--fg')}">${fmtB(tot)}</text>`}
-function renderSummary(){const o=S.ov;if(!o)return;$('#sRx').textContent='▼ '+fmtB(o.totals.rx);$('#sTx').textContent='▲ '+fmtB(o.totals.tx);$('#sRxRate').textContent=fmtR(o.rate.rx);$('#sTxRate').textContent=fmtR(o.rate.tx);gauge(o.totals.rx,o.totals.tx);
+function renderSummary(){const o=S.ov;if(!o)return;$('#sRx').textContent='▼ '+fmtB(o.totals.rx);$('#sTx').textContent='▲ '+fmtB(o.totals.tx);const lr=(S.meta&&S.meta.rate)||o.rate;$('#sRxRate').textContent=fmtR(lr.rx);$('#sTxRate').textContent=fmtR(lr.tx);gauge(o.totals.rx,o.totals.tx);
  const tw=o.wan.rx+o.wan.tx,tl=o.lan.rx+o.lan.tx,mxv=Math.max(tw,tl,1);
  $('#wanTxt').textContent=o.flows_available?fmtB(tw):'—';$('#lanTxt').textContent=o.flows_available?fmtB(tl):'—';
  const bar=(r,t,m)=>`<i class="a" style="width:${r/m*100}%"></i><i class="b" style="width:${t/m*100}%"></i>`;
@@ -474,7 +475,7 @@ async function bulk(blocked){let ok=0,skipped=0;const failed=[];
 $('#blockSel').onclick=()=>bulk(true);$('#allowSel').onclick=()=>bulk(false);
 ['fwSearch','fwFilter'].forEach(i=>$('#'+i).addEventListener('input',renderFw));
 $('#fwMode').onchange=async e=>{const s={...S.meta.settings,auto_block_new_apps:e.target.value==='auto'};if(s.auto_block_new_apps&&!await confirmBox('New applications are blocked AFTER ConWatch notices their first connection, so that first connection may still get through (UDP-only or very short connections can be missed). System components are skipped. This can break software you have not used yet. Enable?')){e.target.value='manual';return}
- const r=await post('/api/settings',s);toast(r.ok?'Saved':r.error);await pollMeta();pollFw()};
+ const r=await post('/api/settings',{auto_block_new_apps:s.auto_block_new_apps});toast(r.ok?'Saved':r.error);await pollMeta();pollFw()};
 async function pollFw(){S.fw=await get('/api/firewall');renderFw()}
 
 /* ---------- alerts ---------- */
@@ -485,11 +486,11 @@ function renderAlerts(){const d=S.al;if(!d)return;const groups=new Map();for(con
   const when=new Date(a.ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
   const body=m?`${avatar(m[1])} <b>${esc(m[1])}</b> initiated its first network connection${m[2]?' to <b>'+esc(a.host||m[2])+'</b>':''}`:`<b>${esc(a.source)}</b> ${esc(a.message)}`;
   return `<div class="alert ${a.read?'':'unread'}"><span class="dot"></span><span class="tagnew ${m?'':a.level}">${m?'NEW':a.level==='critical'?'!':a.level==='warning'?'!':'i'}</span><div class="msg"><span class="app">${body}</span><div class="alact">${a.exe&&a.source==='auto-block'?`<a href="#" data-allowexe="${esc(a.exe)}" title="${esc(a.exe)}">Allow this app</a> `:''}${a.exe?`<a href="#" data-blockexe="${esc(a.exe)}" data-prot="${a.protected?1:0}" title="${esc(a.exe)}">Block this app</a>`:'<span class="mut" title="This alert was recorded without the program path">path unknown</span> '}<a href="#" data-mute="${esc(a.source)}">Mute “${esc(a.source)}”</a></div></div><div class="when"><div class="mut">${m?'First network activity':esc(a.source)}</div>${when}</div></div>`}).join('')}</div>`).join('')||'<div class="empty" style="padding:30px 0;text-align:center">No alerts in this period</div>')+(d.has_more?'<div style="text-align:center;padding:12px"><button class="pill" id="alMore">Load more</button></div>':'')}
-async function pollAlerts(more){const key=`filter=${$('#alFilter').value}&range=${$('#alRange').value}&q=${encodeURIComponent($('#alSearch').value)}`,off=more&&S.al&&S.alKey===key?S.al.alerts.length:0,seq=S.alSeq=(S.alSeq||0)+1;
- const d=await get(`/api/alerts?${key}&offset=${off}`);if(seq!==S.alSeq)return;
+async function pollAlerts(more){const key=`filter=${$('#alFilter').value}&range=${$('#alRange').value}&q=${encodeURIComponent($('#alSearch').value)}`,same=S.al&&S.alKey===key,loaded=same?S.al.alerts.length:0,seq=S.alSeq=(S.alSeq||0)+1;
+ /* "Load more" asks for the next page; a normal refresh re-reads everything already shown (so read marks, new alerts and paging stay consistent) */
+ const off=more&&same?loaded:0,limit=more?200:Math.min(2000,Math.max(200,loaded));
+ const d=await get(`/api/alerts?${key}&offset=${off}&limit=${limit}`);if(seq!==S.alSeq)return;
  if(off){d.alerts=S.al.alerts.concat(d.alerts)}
- else if(S.al&&S.alKey===key&&S.al.alerts.length>d.alerts.length&&d.alerts.length){ /* auto-refresh: keep the pages already loaded below the fresh first page */
-  const lastId=d.alerts[d.alerts.length-1].id;d.alerts=d.alerts.concat(S.al.alerts.filter(a=>a.id<lastId));d.has_more=S.al.has_more}
  S.al=d;S.alKey=key;renderAlerts()}
 ['alFilter','alRange'].forEach(i=>$('#'+i).onchange=pollAlerts);$('#alSearch').oninput=()=>{clearTimeout(S.st);S.st=setTimeout(pollAlerts,250)};
 document.addEventListener('click',async e=>{const al=e.target.closest('[data-allowexe]');if(al){e.preventDefault();const exe=al.dataset.allowexe;if(!await confirmBox('Allow network access for:\n'+exe+'\nThe ConWatch block rules for this file are removed.'))return;const r=await post('/api/firewall',{exe,dir:'both',blocked:false});toast(r.error?r.error:'Allowed');return}
@@ -511,7 +512,7 @@ function renderNet(){const d=S.net;if(!d)return;const now=Math.floor(Date.now()/
   <td>${v.name?'<b>'+esc(v.name)+'</b> ':''}<span class="${v.name?'mut':''}">${v.me?'This computer':esc(KIND_NAME[v.kind]||'Generic')}</span> <a href="#" class="mut" data-rename="${esc(v.mac)}" title="Name this device">✎</a></td><td class="mut">${esc(v.vendor||'')}</td><td>${esc(v.ip)}</td><td class="mut">${esc(v.mac.toUpperCase())}</td><td class="mut">${v.online?'Online':esc(ago(v.last_seen,now))}</td><td class="mut">${esc(ago(v.first_seen,now))}</td></tr>`).join('')||'<tr><td colspan="8" class="empty" style="padding:20px">No devices yet. Press Scan.</td></tr>'}
 async function pollNet(){S.net=await get('/api/network');renderNet()}
 $('#scanBtn').onclick=async()=>{await post('/api/network/scan');S.net&&(S.net.scanning=true);renderNet();toast('Scanning your network…')};
-$('#autoScan').onclick=async()=>{const s={...S.meta.settings,auto_scan:!S.meta.settings.auto_scan};await post('/api/settings',s);await pollMeta();pollNet()};
+$('#autoScan').onclick=async()=>{await post('/api/settings',{auto_scan:!S.meta.settings.auto_scan});await pollMeta();pollNet()};
 $('#netSearch').oninput=renderNet;
 document.addEventListener('click',async e=>{const a=e.target.closest('[data-rename]');if(!a)return;e.preventDefault();const mac=a.dataset.rename,cur=(S.net.devices.find(d=>d.mac===mac)||{}).name||'';const n=await askBox('Name for this device (empty removes the name):',cur);if(n===null)return;const r=await post('/api/network/name',{mac,name:n});toast(r.ok?'Saved':(r.error||'Error'));pollNet()});
 
@@ -531,14 +532,14 @@ document.addEventListener('click',e=>{const a=e.target.closest('[data-hist]');if
 $('#histR').onchange=loadHist;$('#histX').onclick=()=>{H.seq=(H.seq||0)+1;$('#hist').style.display='none'};$('#hist').addEventListener('click',e=>{if(e.target.id==='hist')$('#hist').style.display='none'});
 
 /* ---------- system ---------- */
-function lineChart(id,vals,max,col){const{x,w,h}=setup($(id));vals=gaussSmooth(vals,1.5);const n=vals.length;if(n<2)return;const X=i=>i/(n-1)*w,Y=v=>h-6-(v/max)*(h-26);
+function lineChart(id,vals,max,col,ts){const{x,w,h}=setup($(id));vals=gaussSmooth(vals,1.5);const n=vals.length;if(n<2)return;const t0=ts?ts[0]:0,span=ts?Math.max(1,ts[n-1]-t0):1;const X=i=>ts?(ts[i]-t0)/span*w:i/(n-1)*w,Y=v=>h-6-(v/max)*(h-26);
  x.strokeStyle=css('--grid');x.beginPath();x.moveTo(0,h-.5);x.lineTo(w,h-.5);x.stroke();
  area(x,vals.map((v,i)=>[X(i),Y(v)]),h,col,col,.18)}
 function renderSys(){const d=S.sys;if(!d||S.tab!=='system')return;const s=d.samples;if(!s.length)return;const l=s[s.length-1];
- const cpu=s.map(v=>v[1]),mem=s.map(v=>v[2]/v[3]*100),dsk=s.map(v=>v[4]+v[5]);const mc=nice(Math.max(10,...cpu)*1.2),mm=nice(Math.max(10,...mem)*1.2),md=nice(Math.max(1024*1024,...dsk)*1.2);
+ const ts=s.map(v=>v[0]),cpu=s.map(v=>v[1]),mem=s.map(v=>v[2]/v[3]*100),dsk=s.map(v=>v[4]+v[5]);const mc=nice(Math.max(10,...cpu)*1.2),mm=nice(Math.max(10,...mem)*1.2),md=nice(Math.max(1024*1024,...dsk)*1.2);
  $('#mxCpu').textContent=mc+'%';$('#mxMem').textContent=mm+'%';$('#mxDisk').textContent=fmtR(md);
- const gpu=s.map(v=>v[6]);const hasGpu=gpu.some(v=>v>=0);$('#mxGpu').textContent=hasGpu?'100%':'measuring…';if(hasGpu)lineChart('#cGpu',gpu.map(v=>Math.max(0,v)),100,css('--acc'));
- lineChart('#cCpu',cpu,mc,css('--acc'));lineChart('#cMem',mem,mm,css('--acc'));lineChart('#cDisk',dsk,md,css('--acc'));
+ const gpu=s.map(v=>v[6]);const hasGpu=gpu.some(v=>v>=0);$('#mxGpu').textContent=hasGpu?'100%':'measuring…';if(hasGpu)lineChart('#cGpu',gpu.map(v=>Math.max(0,v)),100,css('--acc'),ts);
+ lineChart('#cCpu',cpu,mc,css('--acc'),ts);lineChart('#cMem',mem,mm,css('--acc'),ts);lineChart('#cDisk',dsk,md,css('--acc'),ts);
  $('#sysStats').innerHTML=[[l[1].toFixed(0)+' %','CPU Usage'],[fmtB(l[2]),'Memory Usage'],[l[6]>=0?l[6].toFixed(0)+' %':'…','GPU Usage'],[fmtR(l[4]),'Disk Read'],[fmtR(l[5]),'Disk Write']].map(([a,b])=>`<div><b>${a}</b><span>${b}</span></div>`).join('')}
 async function pollSys(){S.sys=await get('/api/system?range=300');renderSys()}
 
@@ -562,7 +563,7 @@ function renderSettings(){const m=S.meta;if(!m)return;const s=m.settings;
  <div class="card"><h3>Firewall</h3><div class="set"><div class="t">Approve new applications (block on first connection)<small>The app is blocked as soon as ConWatch sees its first connection, and you get an alert with “Allow this app”. System components and ConWatch are never blocked. Needs administrator rights.</small></div>${sw('auto_block_new_apps',s.auto_block_new_apps)}</div></div>
  <div class="card"><h3>Network</h3><div class="set"><div class="t">Scan the local network every 5 minutes<small>Sends a ping to every address of your subnet</small></div>${sw('auto_scan',s.auto_scan)}</div></div>
  <div class="card"><h3>Firewall profiles</h3><div class="set"><div class="t">Save the current set of blocked applications as a profile (e.g. Home, Public Wi-Fi, Hotspot), then switch with a preview of the changes.</div><button class="pill" id="profSave">Save current…</button></div>
-  ${Object.keys(s.profiles||{}).map(n=>`<div class="set"><div class="t">${esc(n)}<small>${s.profiles[n].length} app(s) with a ConWatch rule</small></div><span><button class="pill" data-prof="apply" data-n="${esc(n)}">Apply…</button> <button class="pill" data-prof="delete" data-n="${esc(n)}">Delete</button></span></div>`).join('')}</div>
+  ${Object.keys(s.profiles||{}).map(n=>`<div class="set"><div class="t">${esc(n)}<small>${s.profiles[n].count} app(s) with a ConWatch rule</small></div><span><button class="pill" data-prof="apply" data-n="${esc(n)}">Apply…</button> <button class="pill" data-prof="delete" data-n="${esc(n)}">Delete</button></span></div>`).join('')}</div>
  <div class="card"><h3>What ConWatch measures</h3><div id="statBox" class="set"><div class="t mut">Loading…</div></div></div>
  <div class="card"><h3>Modules</h3><div class="set"><div class="t">${m.modules.map(n=>`<span class="tagm">${esc(n)}</span>`).join('')}${m.module_errors.map(e=>`<div style="color:var(--bad)">${esc(e)}</div>`).join('')}<small>Write your own: docs/MODULES.md. A module is a program that runs with your rights, so it starts only after you approve this exact version.</small></div></div><div id="modBox"></div></div>
  <div class="card"><h3>About</h3><div class="set"><div class="t">ConWatch ${esc(m.version)}<small>Open source, Apache-2.0 · github.com/2-man/conwatch</small></div></div></div>`;
@@ -573,8 +574,8 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-trus
  if(!x.trusted&&!await confirmBox(`Approve module “${x.name}”?\n\nIt will run this command with YOUR user rights every time ConWatch starts:\n${x.command}\n\nFolder: ${x.dir}\nIf its files change, you must approve it again.`))return;
  const r=await post('/api/modules/trust',{id:x.name+':'+x.fingerprint,trust:!x.trusted});toast(r.ok?(x.trusted?'Revoked – restart ConWatch to stop it':'Approved – restart ConWatch to start it'):(r.error||'Error'));await pollMeta();renderSettings()});
 async function loadStats(){const d=await get('/api/stats'),st=d.storage,box=$('#statBox');if(!box)return;const age=t=>t?new Date(t*1000).toLocaleDateString():'never';
- box.innerHTML=`<div class="t">Per-application traffic (ETW): <b>${d.etw?'active':'unavailable'}</b>${d.etw?'':'<small>'+esc(d.etw_error||'needs administrator rights')+'</small>'}<br>History: <b>${fmtB(st.db_bytes)}</b> on disk · ${st.minute_rows.toLocaleString()} minutes · ${st.traffic_rows.toLocaleString()} seconds (24 h) · ${st.flow_rows.toLocaleString()} flows · ${st.alert_rows.toLocaleString()} alerts<br>Oldest data: ${age(st.oldest_ts)} · Country database: ${d.geo_updated?age(d.geo_updated):'not installed'} · Modules: ${d.modules}${d.db_errors?`<br><b style="color:var(--bad)">Database write problems: ${d.db_errors} (${d.db_dropped} samples lost). Last: ${esc(d.db_last_error)}</b>`:''}<small>Whole-computer totals come from network interfaces (VPN included); per-application and host data come from ETW flows and can differ.</small></div>`}
-async function saveSet(patch){const r=await post('/api/settings',{...S.meta.settings,...patch});toast(r.ok?'Saved':(r.error||'Error'));await pollMeta();renderSettings()}
+ box.innerHTML=`<div class="t">Per-application traffic (ETW): <b>${d.etw?'active':'unavailable'}</b>${d.etw?'':'<small>'+esc(d.etw_error||'needs administrator rights')+'</small>'}<br>History: <b>${fmtB(st.db_bytes)}</b> file (${fmtB(Math.max(0,st.db_bytes-st.free_bytes))} used, ${fmtB(st.free_bytes)} reusable) · ${st.minute_rows.toLocaleString()} minutes · ${st.traffic_rows.toLocaleString()} seconds (24 h) · ${st.flow_rows.toLocaleString()} flows · ${st.alert_rows.toLocaleString()} alerts<br>Oldest data: ${age(st.oldest_ts)} · Country database: ${d.geo_updated?age(d.geo_updated):'not installed'} · Modules: ${d.modules}${d.db_errors||d.db_lost_batches?`<br><b style="color:var(--bad)">Database write problems: ${d.db_errors} errors, ${d.db_lost_batches} writes lost (${d.db_lost_samples} samples), ${d.db_dropped} dropped by a full queue. Last: ${esc(d.db_last_error)}</b>`:''}${st.uncovered_minutes?`<br><span class="mut">${st.uncovered_minutes} minutes have per-second data that the stored totals do not cover; it is kept for inspection.</span>`:''}<small>Whole-computer totals come from network interfaces (VPN included); per-application and host data come from ETW flows and can differ.</small></div>`}
+async function saveSet(patch){const r=await post('/api/settings',patch);toast(r.ok?'Saved':(r.error||'Error'));await pollMeta();renderSettings()}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-set]');if(b){const k=b.dataset.set,v=!S.meta.settings[k];
  if(k==='auto_block_new_apps'&&v&&!await confirmBox('New applications are blocked after ConWatch notices their first connection; that first connection may still get through. System components are skipped. Enable?'))return;saveSet({[k]:v})}
  if(e.target.id==='geoBtn'){const t=e.target;t.disabled=true;t.textContent='Downloading…';const r=await post('/api/geo/download');toast(r.ok?'Country database installed':(r.error||'Download failed'));await pollMeta();renderSettings()}});
@@ -593,7 +594,7 @@ async function poll(force){if(polling&&!force)return;polling=true;try{if(!S.meta
   else if(S.tab==='network'&&(force||n%2===0))await pollNet();
   else if(S.tab==='system')await pollSys();
   applyMeta();
-  const rt=S.tab==='traffic'&&S.ov?S.ov.rate:(S.meta&&S.meta.rate);if(rt)$('#speed').innerHTML=`<span class="rx">▼ ${fmtR(rt.rx)}</span>&nbsp;&nbsp;<span class="tx">▲ ${fmtR(rt.tx)}</span>`}catch(e){}finally{polling=false}}
+  const rt=(S.meta&&S.meta.rate)||(S.ov&&S.ov.rate);if(rt)$('#speed').innerHTML=`<span class="rx">▼ ${fmtR(rt.rx)}</span>&nbsp;&nbsp;<span class="tx">▲ ${fmtR(rt.tx)}</span>`}catch(e){}finally{polling=false}}
 applyView();show(S.tab);
 setInterval(()=>{if(document.hidden)return;n++;if(S.meta&&S.meta.settings.power_save&&n%2)return;poll(false)},1500);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll(true)});

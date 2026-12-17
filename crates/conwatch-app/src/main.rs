@@ -122,6 +122,8 @@ fn main() {
                 window.set_visible(true);
                 window.set_focus();
             } else if ev.id == quit_id {
+                // Write what is still buffered (last seconds of traffic, interface totals) before exiting.
+                conwatch_cli::serve::shutdown_flush();
                 *flow = ControlFlow::Exit;
             }
         }

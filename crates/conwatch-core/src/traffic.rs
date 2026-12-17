@@ -24,10 +24,10 @@ pub fn is_duplicate_binding(name: &str, all: &[&String]) -> bool {
     if low.contains("loopback") || low == "lo" {
         return true;
     }
-    // Binding names look like "<adapter>-<driver name>-0000": same prefix AND a 4-digit instance suffix.
+    // Binding names look like "<adapter>-<driver name>-0000": same prefix AND an instance suffix "-00NN".
     // A separate adapter such as "Ethernet-Backup" has no such suffix and is kept.
     let b = name.as_bytes();
-    let has_suffix = b.len() > 5 && b[b.len() - 5] == b'-' && b[b.len() - 4..].iter().all(|c| c.is_ascii_digit());
+    let has_suffix = b.len() > 5 && b[b.len() - 5] == b'-' && b[b.len() - 4..b.len() - 2] == *b"00" && b[b.len() - 2..].iter().all(|c| c.is_ascii_digit());
     has_suffix && all.iter().any(|o| o.as_str() != name && name.len() > o.len() + 1 && name.starts_with(o.as_str()) && b[o.len()] == b'-')
 }
 
@@ -72,9 +72,9 @@ mod tests {
 
     #[test]
     fn filter_driver_bindings_are_not_counted_twice() {
-        let n: Vec<String> = ["Ethernet 2", "Ethernet 2-VirtualBox NDIS Light-Weight Filter-0000", "Ethernet 2-Npcap Packet Driver (NPCAP)-0000", "Wi-Fi", "Wi-Fi-Backup", "Loopback Pseudo-Interface 1"].map(String::from).to_vec();
+        let n: Vec<String> = ["Ethernet 2", "Ethernet 2-VirtualBox NDIS Light-Weight Filter-0000", "Ethernet 2-Npcap Packet Driver (NPCAP)-0000", "Wi-Fi", "Wi-Fi-Backup", "Wi-Fi-2026", "Loopback Pseudo-Interface 1"].map(String::from).to_vec();
         let all: Vec<&String> = n.iter().collect();
         let kept: Vec<&str> = n.iter().filter(|x| !is_duplicate_binding(x, &all)).map(|x| x.as_str()).collect();
-        assert_eq!(kept, vec!["Ethernet 2", "Wi-Fi", "Wi-Fi-Backup"]);
+        assert_eq!(kept, vec!["Ethernet 2", "Wi-Fi", "Wi-Fi-Backup", "Wi-Fi-2026"]);
     }
 }

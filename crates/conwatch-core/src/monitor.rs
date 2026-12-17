@@ -41,7 +41,8 @@ impl ConnectionMonitor {
 
     /// Current established TCP connections (and bound UDP sockets).
     pub fn snapshot(&mut self) -> Result<Vec<Connection>, String> {
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        // Only names and executable paths are needed (no CPU, memory or disk figures), which is much cheaper.
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet));
         let af = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
         let pf = ProtocolFlags::TCP | ProtocolFlags::UDP;
         let sockets = get_sockets_info(af, pf).map_err(|e| e.to_string())?;

@@ -74,7 +74,7 @@ pub fn local_ifaces() -> Vec<LocalIface> {
         for n in data.ip_networks() {
             if let IpAddr::V4(ip) = n.addr {
                 if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                    out.push(LocalIface { ip, mac: mac.clone(), prefix: if (8..=30).contains(&n.prefix) { n.prefix } else { 24 } });
+                    out.push(LocalIface { ip, mac: mac.clone(), prefix: if n.prefix == 0 { 24 } else { n.prefix } });
                 }
             }
         }
@@ -124,7 +124,8 @@ pub fn scan() -> Vec<(String, String)> {
     let mine: Vec<Ipv4Addr> = local_ifaces().iter().map(|i| i.ip).collect();
     let mut seen_nets: Vec<(u32, u8)> = Vec::new();
     for i in local_ifaces() {
-        if !i.ip.is_private() || seen_nets.len() >= 4 {
+        // Point-to-point links (/31, /32: VPN tunnels) have no neighbours to discover.
+        if !i.ip.is_private() || seen_nets.len() >= 4 || i.prefix > 30 {
             continue;
         }
         let key = (u32::from(i.ip) & (u32::MAX << (32 - i.prefix.clamp(23, 30) as u32)), i.prefix.clamp(23, 30));
