@@ -31,7 +31,11 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\conwatch.iss
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC not found at $iscc" }
+          & $iscc installer\conwatch.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          if (-not (Get-ChildItem dist -Filter *.exe)) { throw "installer was not produced in dist/" }
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: zip -r ${{ matrix.asset }} target/release/conwatch target/release/conwatch-app LICENSE README.md modules

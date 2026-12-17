@@ -47,7 +47,10 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let t = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, t).map_err(|e| e.to_string())
+        // Write a temp file and rename it over the real one, so a crash cannot leave half a file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, t).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
     }
 }
 

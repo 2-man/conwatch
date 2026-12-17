@@ -273,7 +273,7 @@ const cc=c=>c?`<img class="flag" src="/flags/${esc(c.toLowerCase())}.png" title=
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',3200)}
 function confirmBox(msg){return new Promise(r=>{$('#modalMsg').textContent=msg;$('#modal').style.display='flex';const done=v=>{$('#modal').style.display='none';r(v)};$('#mYes').onclick=()=>done(true);$('#mNo').onclick=()=>done(false)})}
 async function get(p){const r=await fetch(p,{cache:'no-store'});return r.json()}
-async function post(p,b){const r=await fetch(p,{method:'POST',headers:{'X-ConWatch':'1'},body:JSON.stringify(b||{})});return r.json()}
+async function post(p,b){const r=await fetch(p,{method:'POST',headers:{'X-ConWatch':'__CW_TOKEN__'},body:JSON.stringify(b||{})});return r.json()}
 const nice=v=>{const e=Math.pow(10,Math.floor(Math.log10(Math.max(v,1))));for(const m of [1,2,5,10])if(m*e>=v)return m*e;return 10*e};
 
 /* ---------- navigation ---------- */
@@ -355,7 +355,9 @@ function renderBreakdown(){const b=S.bd;if(!b||S.tab!=='traffic'||S.view!=='spli
   +col('Hosts',b.hosts,i=>`${cc(i.country)||avatar(i.app||'?')}<span class="nm" title="${esc(i.name)} — ${esc(i.app)}">${esc(i.name)}</span>`,noflow)
   +col('Traffic Type',b.types,i=>`<span></span><span class="nm">${esc(i.name)}</span>`,noflow)
   +col('Countries',countries,i=>`${cc(i.code)||'<span></span>'}<span class="nm">${esc(i.name||cname(i.code))}</span>`,!b.flows_available?noflow:(b.geo?'No data yet':'Download the country database in Settings'),!b.geo&&b.flows_available?'Download the country database in Settings to see countries':'')}
-async function pollTraffic(){const jobs=[get('/api/overview?range='+S.range).then(d=>{S.ov=d;prepTraffic();renderSummary()})];
+async function pollTraffic(){const key=S.range+'|'+S.view,every=S.range>=86400?30000:0; /* long ranges change slowly: refresh every 30 s, immediately after a range/view change */
+ if(S.ov&&S.trKey===key&&Date.now()-S.trAt<every){drawMini();return}
+ S.trKey=key;S.trAt=Date.now();const jobs=[get('/api/overview?range='+S.range).then(d=>{S.ov=d;prepTraffic();renderSummary()})];
  if(S.view==='split'||S.view==='map')jobs.push(get('/api/breakdown?range='+S.range).then(d=>{S.bd=d;renderBreakdown();renderMap()}));
  if(!S.miniAt||Date.now()-S.miniAt>30000){S.miniAt=Date.now();jobs.push(get('/api/overview?range=86400').then(d=>{S.mini=d;drawMini()}))}
  await Promise.all(jobs);drawMini()}
@@ -497,7 +499,7 @@ async function poll(force){if(polling&&!force)return;polling=true;try{if(!S.meta
   else if(S.tab==='network'&&(force||n%2===0))await pollNet();
   else if(S.tab==='system')await pollSys();
   applyMeta();
-  if(S.ov)$('#speed').innerHTML=`<span class="rx">▼ ${fmtR(S.ov.rate.rx)}</span>&nbsp;&nbsp;<span class="tx">▲ ${fmtR(S.ov.rate.tx)}</span>`}catch(e){}finally{polling=false}}
+  const rt=S.tab==='traffic'&&S.ov?S.ov.rate:(S.meta&&S.meta.rate);if(rt)$('#speed').innerHTML=`<span class="rx">▼ ${fmtR(rt.rx)}</span>&nbsp;&nbsp;<span class="tx">▲ ${fmtR(rt.tx)}</span>`}catch(e){}finally{polling=false}}
 applyView();show(S.tab);
 setInterval(()=>{if(document.hidden)return;n++;poll(false)},1500);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll(true)});

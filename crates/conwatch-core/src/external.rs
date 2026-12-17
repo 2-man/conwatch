@@ -56,7 +56,10 @@ fn default_level() -> AlertLevel {
 pub struct ExternalModule {
     manifest: Manifest,
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// Bounded queue to a writer thread: a slow module can never stall the sampler.
+    out: Option<std::sync::mpsc::SyncSender<String>>,
+    /// Events dropped because the module did not keep up.
+    dropped: u64,
     actions: Receiver<Action>,
 }
 
@@ -75,7 +78,17 @@ impl ExternalModule {
         let mut child = crate::no_window(&mut cmd)
             .spawn()
             .map_err(|e| format!("{}: cannot start '{}': {e}", manifest.name, manifest.command))?;
-        let stdin = child.stdin.take();
+        let mut stdin: Option<ChildStdin> = child.stdin.take();
+        let (otx, orx) = std::sync::mpsc::sync_channel::<String>(1024);
+        thread::spawn(move || {
+            if let Some(stdin) = stdin.as_mut() {
+                for line in orx {
+                    if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, rx) = channel();
         thread::spawn(move || {
@@ -87,7 +100,7 @@ impl ExternalModule {
                 }
             }
         });
-        Ok(Self { manifest, child, stdin, actions: rx })
+        Ok(Self { manifest, child, out: Some(otx), dropped: 0, actions: rx })
     }
 }
 
@@ -111,9 +124,16 @@ impl Module for ExternalModule {
             }
         }
         if self.can("events:read") {
-            if let (Some(stdin), Ok(line)) = (self.stdin.as_mut(), serde_json::to_string(event)) {
-                if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
-                    self.stdin = None; // module exited
+            if let (Some(out), Ok(line)) = (self.out.as_ref(), serde_json::to_string(event)) {
+                match out.try_send(line) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        self.dropped += 1;
+                        if self.dropped.is_power_of_two() {
+                            eprintln!("[{}] module is not keeping up; {} events dropped", self.manifest.name, self.dropped);
+                        }
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => self.out = None, // module exited
                 }
             }
         }

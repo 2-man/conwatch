@@ -47,8 +47,32 @@ fn start_server() -> String {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    // Another instance (or the CLI) already serves the dashboard: just attach to it.
-    format!("http://127.0.0.1:{PORT}")
+    // Something already listens on the port. Attach only if it really is a ConWatch dashboard.
+    if is_conwatch(PORT) {
+        return format!("http://127.0.0.1:{PORT}");
+    }
+    let _ = std::fs::write(
+        conwatch_cli::data_dir().join("startup-error.txt"),
+        format!("Port {PORT} is in use by another program (not ConWatch), or the database could not be opened."),
+    );
+    eprintln!("ConWatch: port {PORT} is used by another program");
+    std::process::exit(1);
+}
+
+/// Does a ConWatch dashboard answer on this port? (plain HTTP GET /api/meta)
+fn is_conwatch(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(800)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    if s.write_all(format!("GET /api/meta HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.contains("\"modules\"") && text.contains("\"procnet_error\"")
 }
 
 fn main() {

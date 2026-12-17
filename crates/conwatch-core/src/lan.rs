@@ -173,8 +173,47 @@ impl LanScanner {
     }
 }
 
+/// Default gateways from `route print` lines `0.0.0.0 0.0.0.0 <gateway> ...`.
+pub fn parse_gateways(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 3 && f[0] == "0.0.0.0" && f[1] == "0.0.0.0" && f[2].parse::<std::net::Ipv4Addr>().is_ok()).then(|| f[2].to_string())
+        })
+        .collect()
+}
+
+/// System default gateways (cached for a minute; empty if unknown).
+pub fn default_gateways() -> Vec<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, v)) = c.as_ref() {
+        if t.elapsed() < Duration::from_secs(60) {
+            return v.clone();
+        }
+    }
+    #[cfg(windows)]
+    let v = crate::no_window(std::process::Command::new("route").args(["print", "-4", "0.0.0.0"]))
+        .output()
+        .map(|o| parse_gateways(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let v: Vec<String> = Vec::new();
+    *c = Some((Instant::now(), v.clone()));
+    v
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_default_gateways() {
+        let out = "Active Routes:\nNetwork Destination        Netmask          Gateway       Interface  Metric\n          0.0.0.0          0.0.0.0    192.168.100.1   192.168.100.19     25\n        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331\n";
+        assert_eq!(super::parse_gateways(out), vec!["192.168.100.1".to_string()]);
+        assert!(super::parse_gateways("nothing").is_empty());
+    }
+
     use super::*;
     #[test]
     fn parses_windows_and_mac() {

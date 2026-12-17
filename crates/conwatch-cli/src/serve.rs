@@ -24,6 +24,22 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const INDEX: &str = include_str!("../ui/index.html");
 const WORLD_SVG: &str = include_str!("../ui/world.svg");
 
+/// Per-run secret embedded in the page we serve; POST requests must echo it in `X-ConWatch`.
+fn session_token() -> &'static str {
+    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut out = String::new();
+        for _ in 0..4 {
+            // RandomState is seeded from the OS random generator.
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            out.push_str(&format!("{:016x}", h.finish()));
+        }
+        out
+    })
+}
+
 #[derive(Default)]
 struct State {
     conns: Vec<Connection>,
@@ -32,6 +48,8 @@ struct State {
     sys_hist: VecDeque<SystemSample>,
     /// bytes during the last second per application (rx, tx)
     app_rates: HashMap<String, (u64, u64)>,
+    /// Whole-computer (rx, tx) bytes/s from the latest sample.
+    total_rate: (u64, u64),
     spark: HashMap<String, VecDeque<u64>>,
     online: HashSet<String>,
     scanning: bool,
@@ -204,7 +222,12 @@ fn collector(state: Shared, store: Store) {
                 _ => true,
             });
         }
-        events.push(traffic.sample());
+        let sample_ev = traffic.sample();
+        if let Event::TrafficSample { rx_bytes, tx_bytes, interval_ms } = &sample_ev {
+            let ms = (*interval_ms).max(1);
+            state.lock().unwrap().total_rate = (rx_bytes * 1000 / ms, tx_bytes * 1000 / ms);
+        }
+        events.push(sample_ev);
         if tick.is_multiple_of(10) {
             let devs = lan_scanner.devices();
             let st = store.lock().unwrap();
@@ -448,7 +471,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
     let q = query(&full);
     let method = req.method().clone();
     // Custom header forces a CORS preflight, which we never answer: blocks cross-site writes.
-    let csrf_ok = req.headers().iter().any(|h| h.field.equiv("X-ConWatch"));
+    let csrf_ok = req.headers().iter().any(|h| h.field.equiv("X-ConWatch") && h.value.as_str() == session_token());
     if method == Method::Post && !csrf_ok {
         let _ = req.respond(json_resp(json!({"error": "forbidden"}), 403));
         return;
@@ -457,7 +480,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
 
     let resp = match (&method, path.as_str()) {
         (Method::Get, "/") => {
-            let r = Response::from_string(INDEX).with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap());
+            let r = Response::from_string(INDEX.replace("__CW_TOKEN__", session_token())).with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap());
             let _ = req.respond(r);
             return;
         }
@@ -516,6 +539,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                     "modules": s.modules,
                     "module_errors": s.module_errors,
                     "unread": unread,
+                    "rate": {"rx": s.total_rate.0, "tx": s.total_rate.1},
                     "can_elevate": cfg!(windows) && s.procnet_error.is_some(),
                 }),
                 200,
@@ -710,6 +734,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let devs = store.lock().unwrap().devices().unwrap_or_default();
             let s = state.lock().unwrap();
             let mut devs = devs;
+            let gws = lan::default_gateways();
             let me: HashSet<String> = lan::local_ifaces().iter().map(|i| i.ip.to_string()).collect();
             // Show this computer too (it is not in its own ARP cache).
             let ips: Vec<String> = devs.iter().map(|d| d.ip.clone()).collect();
@@ -724,7 +749,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 .map(|d| {
                     let v = vendor::vendor(&d.mac);
                     let is_me = me.contains(&d.ip);
-                    let gateway = d.ip.ends_with(".1");
+                    let gateway = gws.contains(&d.ip) || (gws.is_empty() && d.ip.ends_with(".1"));
                     let kind = if is_me { "computer" } else { vendor::kind(v, gateway) };
                     json!({"ip": d.ip, "mac": d.mac, "vendor": v, "kind": kind, "me": is_me, "online": is_me || s.online.contains(&d.mac), "first_seen": d.first_seen, "last_seen": d.last_seen})
                 })
@@ -751,12 +776,15 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 Err(e) => json_resp(json!({"error": e.to_string()}), 400),
                 Ok(new) => {
                     let new = new.sanitized();
-                    let mut s = state.lock().unwrap();
-                    s.spike_bps.store(new.spike_mb_s as u64 * 1024 * 1024, Ordering::Relaxed);
-                    s.new_app_alerts.store(new.alert_new_apps, Ordering::Relaxed);
-                    s.settings = new.clone();
+                    // Persist first; only a successful save changes the running settings.
                     match new.save(&settings_path()) {
-                        Ok(()) => json_resp(json!({"ok": true}), 200),
+                        Ok(()) => {
+                            let mut s = state.lock().unwrap();
+                            s.spike_bps.store(new.spike_mb_s as u64 * 1024 * 1024, Ordering::Relaxed);
+                            s.new_app_alerts.store(new.alert_new_apps, Ordering::Relaxed);
+                            s.settings = new;
+                            json_resp(json!({"ok": true}), 200)
+                        }
                         Err(e) => json_resp(json!({"error": e}), 500),
                     }
                 }
