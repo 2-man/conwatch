@@ -142,26 +142,38 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS exe_stamps(exe TEXT PRIMARY KEY COLLATE NOCASE, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS known_apps(app TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY, ip TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS device_names(mac TEXT PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS alerts(ts INTEGER NOT NULL, level TEXT NOT NULL, source TEXT NOT NULL, message TEXT NOT NULL);",
         )
         .map_err(|e| e.to_string())?;
         // Migration: alerts.read (ignore the error if the column already exists).
         let _ = db.execute("ALTER TABLE alerts ADD COLUMN read INTEGER NOT NULL DEFAULT 0", []);
-        // Migration: build the per-minute rollup from existing per-second history (once).
-        let empty: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM traffic_min)", [], |r| r.get(0)).unwrap_or(false);
-        if empty {
-            let _ = db.execute(
-                "INSERT OR IGNORE INTO traffic_min SELECT ts/60*60, SUM(rx), SUM(tx), SUM(ms) FROM traffic GROUP BY ts/60*60",
-                [],
-            );
+        let _ = db.execute("ALTER TABLE alerts ADD COLUMN exe TEXT", []);
+        // Migration (once, all-or-nothing): complete the per-minute rollup from per-second history.
+        // Any failure aborts start-up instead of silently continuing, because pruning relies on the rollup.
+        let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+        if ver < 3 {
+            db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+            let r = db
+                .execute("INSERT OR IGNORE INTO traffic_min SELECT ts/60*60, SUM(rx), SUM(tx), SUM(ms) FROM traffic GROUP BY ts/60*60", [])
+                .and_then(|_| db.execute_batch("PRAGMA user_version = 3"));
+            if let Err(e) = r {
+                let _ = db.execute_batch("ROLLBACK");
+                return Err(format!("history migration failed (nothing was deleted): {e}"));
+            }
+            db.execute_batch("COMMIT").map_err(|e| e.to_string())?;
         }
         Ok(Self { db })
     }
 
     /// Persist the events worth keeping (traffic samples and alerts).
     pub fn record(&self, ev: &Event) -> Result<(), String> {
-        let ts = now_secs();
+        self.record_at(now_secs(), ev)
+    }
+
+    /// Like `record`, with an explicit timestamp (for events whose write was deferred).
+    pub fn record_at(&self, ts: i64, ev: &Event) -> Result<(), String> {
         match ev {
             Event::TrafficSample { rx_bytes, tx_bytes, interval_ms } => {
                 let (rx, tx, ms) = (*rx_bytes as i64, *tx_bytes as i64, *interval_ms as i64);
@@ -175,13 +187,24 @@ impl Storage {
                 self.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![ts, rx, tx, ms])
             }
             Event::Alert(a) => self.db.execute(
-                "INSERT INTO alerts(ts, level, source, message) VALUES(?,?,?,?)",
-                params![ts, format!("{:?}", a.level).to_lowercase(), a.source, a.message],
+                "INSERT INTO alerts(ts, level, source, message, exe) VALUES(?,?,?,?,?)",
+                params![ts, format!("{:?}", a.level).to_lowercase(), a.source, a.message, a.exe],
             ),
             _ => return Ok(()),
         }
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+
+    /// Persist (timestamp, event) pairs in one transaction.
+    pub fn record_all_at(&self, evs: &[(i64, Event)]) -> Result<(), String> {
+        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        let mut res = Ok(());
+        for (ts, e) in evs {
+            res = res.and(self.record_at(*ts, e));
+        }
+        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
+        res
     }
 
     /// Persist many events in one transaction (one disk sync per tick instead of one per event).
@@ -323,7 +346,6 @@ impl Storage {
         hosts.truncate(host_limit);
         let mut ports: Vec<_> = ports.into_iter().map(|((p, u), (r, t))| (p, u, r, t)).collect();
         ports.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
-        ports.truncate(200);
         let pairs = pair_map.into_iter().map(|((i, a), b)| (i, a, b)).collect();
         Ok(Breakdown { apps, hosts, ports, lan, pairs })
     }
@@ -410,20 +432,11 @@ impl Storage {
 
     /// Total (rx, tx) bytes since `since`.
     pub fn usage_since(&self, since: i64) -> Result<(u64, u64), String> {
-        // Exact per-second data while it exists (last 24 h); the rollup for longer spans.
-        let sql = if now_secs() - since >= 3600 {
-            "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic_min WHERE minute>=?"
-        } else {
-            "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic WHERE ts>=?"
-        };
-        self.db
-            .query_row(sql, [since], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
-            })
-            .map_err(|e| e.to_string())
+        self.usage_between(since, now_secs() + 60)
     }
 
-    /// Total (rx, tx) bytes in `[from, to]`: exact per-second data while it exists (24 h), else per-minute.
+    /// Total (rx, tx) bytes in `[from, to]`: exact per-second data while it exists (about 24 h);
+    /// older spans use the per-minute rollup, counting the whole first minute.
     pub fn usage_between(&self, from: i64, to: i64) -> Result<(u64, u64), String> {
         let sql = if now_secs() - from < 86_000 {
             "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM traffic WHERE ts>=?1 AND ts<=?2"
@@ -435,20 +448,30 @@ impl Storage {
             .map_err(|e| e.to_string())
     }
 
+    /// Small persistent key/value store (e.g. alert thresholds that must survive restarts).
+    pub fn kv_get(&self, k: &str) -> Option<String> {
+        self.db.query_row("SELECT v FROM kv WHERE k=?", [k], |r| r.get(0)).ok()
+    }
+
+    pub fn kv_set(&self, k: &str, v: &str) {
+        let _ = self.db.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", params![k, v]);
+    }
+
     // ---- alerts -------------------------------------------------------------
 
-    /// Newest alerts first. `needle` (case-insensitive substring of source or message) is applied
-    /// in SQL before `limit`, so old matches are still found.
-    pub fn recent_alerts(&self, limit: usize, important_only: bool, since: i64, needle: &str) -> Result<Vec<AlertRow>, String> {
+    /// Newest alerts first, at most `limit` after skipping `offset` matches. `needle` is a
+    /// case-insensitive (Unicode-aware) substring of source or message; it is applied before
+    /// paging, so old matches are found. Returns the page and whether more matches exist.
+    pub fn alerts_page(&self, limit: usize, offset: usize, important_only: bool, since: i64, needle: &str) -> Result<(Vec<AlertRow>, bool), String> {
         let sql = if important_only {
-            "SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=?1 AND level != 'info' AND (?2 = '' OR instr(lower(message), ?2) > 0 OR instr(lower(source), ?2) > 0) ORDER BY ts DESC, rowid DESC LIMIT ?3"
+            "SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 AND level != 'info' ORDER BY ts DESC, rowid DESC"
         } else {
-            "SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=?1 AND (?2 = '' OR instr(lower(message), ?2) > 0 OR instr(lower(source), ?2) > 0) ORDER BY ts DESC, rowid DESC LIMIT ?3"
+            "SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 ORDER BY ts DESC, rowid DESC"
         };
         let needle = needle.to_lowercase();
         let mut st = self.db.prepare(sql).map_err(|e| e.to_string())?;
         let rows = st
-            .query_map(params![since, needle, limit as i64], |r| {
+            .query_map(params![since], |r| {
                 let lvl: String = r.get(2)?;
                 let level = match lvl.as_str() {
                     "critical" => AlertLevel::Critical,
@@ -458,19 +481,39 @@ impl Storage {
                 Ok(AlertRow {
                     id: r.get(0)?,
                     ts: r.get(1)?,
-                    alert: Alert { level, source: r.get(3)?, message: r.get(4)? },
+                    alert: Alert { level, source: r.get(3)?, message: r.get(4)?, exe: r.get(6)? },
                     read: r.get::<_, i64>(5)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+        let mut out = Vec::new();
+        let mut skipped = 0;
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            if !needle.is_empty() && !row.alert.message.to_lowercase().contains(&needle) && !row.alert.source.to_lowercase().contains(&needle) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, true));
+            }
+            out.push(row);
+        }
+        Ok((out, false))
+    }
+
+    pub fn recent_alerts(&self, limit: usize, important_only: bool, since: i64, needle: &str) -> Result<Vec<AlertRow>, String> {
+        self.alerts_page(limit, 0, important_only, since, needle).map(|p| p.0)
     }
 
     /// Alerts with `from <= ts <= to`, newest first.
     pub fn alerts_between(&self, from: i64, to: i64, limit: usize) -> Result<Vec<AlertRow>, String> {
         let mut st = self
             .db
-            .prepare("SELECT rowid, ts, level, source, message, read FROM alerts WHERE ts>=?1 AND ts<=?2 ORDER BY ts DESC, rowid DESC LIMIT ?3")
+            .prepare("SELECT rowid, ts, level, source, message, read, exe FROM alerts WHERE ts>=?1 AND ts<=?2 ORDER BY ts DESC, rowid DESC LIMIT ?3")
             .map_err(|e| e.to_string())?;
         let rows = st
             .query_map(params![from, to, limit as i64], |r| {
@@ -480,7 +523,7 @@ impl Storage {
                     "warning" => AlertLevel::Warning,
                     _ => AlertLevel::Info,
                 };
-                Ok(AlertRow { id: r.get(0)?, ts: r.get(1)?, alert: Alert { level, source: r.get(3)?, message: r.get(4)? }, read: r.get::<_, i64>(5)? != 0 })
+                Ok(AlertRow { id: r.get(0)?, ts: r.get(1)?, alert: Alert { level, source: r.get(3)?, message: r.get(4)?, exe: r.get(6)? }, read: r.get::<_, i64>(5)? != 0 })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
@@ -560,7 +603,7 @@ impl Storage {
         let raw_cut = cut.max(now_secs() - 86400);
         self.db
             .execute_batch(&format!(
-                "DELETE FROM traffic WHERE ts<{raw_cut}; DELETE FROM traffic_min WHERE minute<{cut};
+                "DELETE FROM traffic WHERE ts<{raw_cut} AND ts/60*60 IN (SELECT minute FROM traffic_min); DELETE FROM traffic_min WHERE minute<{cut};
                  DELETE FROM flows WHERE minute<{cut}; DELETE FROM alerts WHERE ts<{cut};"
             ))
             .map_err(|e| e.to_string())
@@ -579,8 +622,8 @@ mod tests {
     fn traffic_and_alerts() {
         let s = Storage::open_memory().unwrap();
         s.record(&Event::TrafficSample { rx_bytes: 2000, tx_bytes: 1000, interval_ms: 1000 }).unwrap();
-        s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: "m".into() })).unwrap();
-        s.record(&Event::Alert(Alert { level: AlertLevel::Info, source: "t".into(), message: "i".into() })).unwrap();
+        s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: "m".into(), exe: None })).unwrap();
+        s.record(&Event::Alert(Alert { level: AlertLevel::Info, source: "t".into(), message: "i".into(), exe: None })).unwrap();
         assert_eq!(s.traffic_buckets(0, 60).unwrap()[0].1, 2000);
         assert_eq!(s.usage_since(0).unwrap(), (2000, 1000));
         assert_eq!(s.recent_alerts(5, false, 0, "").unwrap().len(), 2);
@@ -641,6 +684,46 @@ mod tests {
     }
 
     #[test]
+    fn failed_rollup_migration_aborts_and_keeps_history() {
+        let db = Db::open_in_memory().unwrap();
+        let old = now_secs() - 2 * 86400;
+        db.execute_batch(&format!(
+            "CREATE TABLE traffic(ts INTEGER NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
+             INSERT INTO traffic VALUES({old}, 1000, 0, 1000);
+             CREATE TABLE traffic_min(minute INTEGER PRIMARY KEY, rx INTEGER NOT NULL, tx INTEGER NOT NULL, ms INTEGER NOT NULL);
+             CREATE TRIGGER nope BEFORE INSERT ON traffic_min BEGIN SELECT RAISE(ABORT, 'rejected'); END;"
+        ))
+        .unwrap();
+        let r = Storage::init(db);
+        assert!(r.is_err(), "start-up must stop instead of continuing without a rollup");
+    }
+
+    #[test]
+    fn prune_keeps_raw_rows_that_have_no_rollup_yet() {
+        let s = Storage::open_memory().unwrap();
+        let old = now_secs() - 3 * 86400;
+        s.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![old, 5, 5, 1000]).unwrap();
+        s.prune(90).unwrap();
+        let n: i64 = s.db.query_row("SELECT COUNT(*) FROM traffic", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "a raw row without an aggregate must not be deleted");
+        s.db.execute("INSERT INTO traffic_min VALUES(?,?,?,?)", params![old / 60 * 60, 5, 5, 1000]).unwrap();
+        s.prune(90).unwrap();
+        let n: i64 = s.db.query_row("SELECT COUNT(*) FROM traffic", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn usage_is_consistent_around_the_one_hour_mark() {
+        let s = Storage::open_memory().unwrap();
+        let ts = now_secs() - 3598;
+        s.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![ts, 1_000_000_000i64, 0, 1000]).unwrap();
+        s.db.execute("INSERT INTO traffic_min VALUES(?,?,?,?)", params![ts / 60 * 60, 1_000_000_000i64, 0, 1000]).unwrap();
+        assert_eq!(s.usage_since(now_secs() - 3599).unwrap().0, 1_000_000_000);
+        assert_eq!(s.usage_since(now_secs() - 3600).unwrap().0, 1_000_000_000);
+        assert_eq!(s.usage_since(now_secs() - 3601).unwrap().0, 1_000_000_000);
+    }
+
+    #[test]
     fn minute_rollup_matches_raw_and_survives_prune() {
         let s = Storage::open_memory().unwrap();
         for _ in 0..5 {
@@ -664,13 +747,20 @@ mod tests {
     #[test]
     fn alert_search_reaches_past_limit() {
         let s = Storage::open_memory().unwrap();
-        s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: "Needle-OLD".into() })).unwrap();
+        s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: "Needle-OLD".into(), exe: None })).unwrap();
         for i in 0..20 {
-            s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: format!("filler {i}") })).unwrap();
+            s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: format!("filler {i}"), exe: None })).unwrap();
         }
         assert!(!s.recent_alerts(5, true, 0, "").unwrap().iter().any(|a| a.alert.message == "Needle-OLD"));
         let hit = s.recent_alerts(5, true, 0, "needle-old").unwrap();
         assert_eq!(hit.len(), 1);
+        // Unicode case folding and paging.
+        s.record(&Event::Alert(Alert { level: AlertLevel::Warning, source: "t".into(), message: "ŁÓDŹ".into(), exe: None })).unwrap();
+        assert_eq!(s.recent_alerts(5, true, 0, "łódź").unwrap().len(), 1);
+        let (p1, more) = s.alerts_page(10, 0, true, 0, "").unwrap();
+        assert_eq!((p1.len(), more), (10, true));
+        let (p3, more3) = s.alerts_page(10, 20, true, 0, "").unwrap();
+        assert_eq!((p3.len(), more3), (2, false));
         assert_eq!(hit[0].alert.message, "Needle-OLD");
     }
 

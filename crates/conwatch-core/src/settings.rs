@@ -3,6 +3,32 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// One firewall rule in a profile: which directions of an executable are blocked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RuleRepr")]
+pub struct ProfileRule {
+    pub exe: String,
+    pub inbound: bool,
+    pub outbound: bool,
+}
+
+/// Older versions stored a bare path (= both directions).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RuleRepr {
+    Legacy(String),
+    Full { exe: String, inbound: bool, outbound: bool },
+}
+
+impl From<RuleRepr> for ProfileRule {
+    fn from(r: RuleRepr) -> Self {
+        match r {
+            RuleRepr::Legacy(exe) => ProfileRule { exe, inbound: true, outbound: true },
+            RuleRepr::Full { exe, inbound, outbound } => ProfileRule { exe, inbound, outbound },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -31,7 +57,7 @@ pub struct Settings {
     /// Alert sources that are dropped (not stored, no notification).
     pub muted_sources: Vec<String>,
     /// Firewall profiles: name -> executables to block (applied on request).
-    pub profiles: std::collections::BTreeMap<String, Vec<String>>,
+    pub profiles: std::collections::BTreeMap<String, Vec<ProfileRule>>,
 }
 
 impl Default for Settings {
@@ -99,6 +125,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profiles_keep_directions_and_read_legacy_paths() {
+        let s: Settings = serde_json::from_str(r#"{"profiles":{"Old":["C:\\a.exe"],"New":[{"exe":"C:\\b.exe","inbound":true,"outbound":false}]}}"#).unwrap();
+        assert_eq!(s.profiles["Old"], vec![ProfileRule { exe: "C:\\a.exe".into(), inbound: true, outbound: true }]);
+        assert_eq!(s.profiles["New"][0], ProfileRule { exe: "C:\\b.exe".into(), inbound: true, outbound: false });
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
     #[test]
     fn sanitizes() {
         let s = Settings { theme: "neon".into(), retention_days: 0, spike_mb_s: 999_999, budget_day: 99, ..Settings::default() }.sanitized();

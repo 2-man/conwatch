@@ -16,7 +16,13 @@ impl Context {
             level,
             source: source.to_string(),
             message: message.into(),
+            exe: None,
         }));
+    }
+
+    /// Alert about a specific executable (lets the UI offer a precise "Block" action).
+    pub fn alert_exe(&mut self, level: AlertLevel, source: &str, message: impl Into<String>, exe: Option<String>) {
+        self.emit(Event::Alert(Alert { level, source: source.to_string(), message: message.into(), exe }));
     }
 }
 

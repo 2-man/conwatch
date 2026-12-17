@@ -11,7 +11,7 @@ pub enum Dir {
 }
 
 impl Dir {
-    fn tag(self) -> &'static str {
+    pub fn tag(self) -> &'static str {
         match self {
             Dir::In => "in",
             Dir::Out => "out",
@@ -112,11 +112,16 @@ pub fn block_dir(exe: &str, dir: Dir) -> Result<(), String> {
 pub fn unblock_dir(exe: &str, dir: Dir) -> Result<(), String> {
     validate_name(exe)?;
     let r = netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name(exe, dir))]);
-    if r.is_err() {
-        // Missing rule is fine; a real failure leaves the rule in place.
-        let still = blocked().iter().any(|b| b.exe.eq_ignore_ascii_case(exe) && if dir == Dir::In { b.inbound } else { b.outbound });
-        if still {
-            return r.map(|_| ());
+    if let Err(e) = r {
+        // A missing rule is fine, but only if we can actually confirm that it is gone.
+        match try_blocked() {
+            Ok(list) => {
+                let still = list.iter().any(|b| b.exe.eq_ignore_ascii_case(exe) && if dir == Dir::In { b.inbound } else { b.outbound });
+                if still {
+                    return Err(e);
+                }
+            }
+            Err(read_err) => return Err(format!("{e}; and the rules could not be read back: {read_err}")),
         }
     }
     Ok(())
@@ -143,6 +148,24 @@ pub fn unblock_dir(_exe: &str, _dir: Dir) -> Result<(), String> {
 }
 #[cfg(not(windows))]
 fn delete_legacy(_exe: &str) {}
+
+/// True when this process can change firewall rules (elevated). Cached.
+#[cfg(windows)]
+pub fn can_modify() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        // High mandatory integrity level SID appears in the token groups of an elevated process.
+        crate::no_window(std::process::Command::new("whoami").arg("/groups"))
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("S-1-16-12288"))
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn can_modify() -> bool {
+    false
+}
 
 /// Block both directions.
 pub fn block(exe: &str) -> Result<(), String> {

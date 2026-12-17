@@ -19,7 +19,7 @@ use serde::Deserialize;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +51,13 @@ enum Action {
 
 fn default_level() -> AlertLevel {
     AlertLevel::Info
+}
+
+/// Events or module replies discarded because a module could not keep up (all modules together).
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn dropped_events() -> u64 {
+    DROPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct ExternalModule {
@@ -90,12 +97,16 @@ impl ExternalModule {
             }
         });
         let stdout = child.stdout.take().ok_or("no stdout")?;
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Action>(1024);
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(a) = serde_json::from_str::<Action>(&line) {
-                    if tx.send(a).is_err() {
-                        break;
+                    match tx.try_send(a) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                     }
                 }
             }
@@ -129,6 +140,7 @@ impl Module for ExternalModule {
                     Ok(()) => {}
                     Err(std::sync::mpsc::TrySendError::Full(_)) => {
                         self.dropped += 1;
+                        DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if self.dropped.is_power_of_two() {
                             eprintln!("[{}] module is not keeping up; {} events dropped", self.manifest.name, self.dropped);
                         }

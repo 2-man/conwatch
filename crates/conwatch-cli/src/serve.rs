@@ -8,7 +8,7 @@ use conwatch_core::lan::{self, LanScanner};
 use conwatch_core::monitor::ConnectionMonitor;
 use conwatch_core::procnet::{self, ProcCounters};
 use conwatch_core::resolve::{is_public, Geo, HostResolver};
-use conwatch_core::settings::Settings;
+use conwatch_core::settings::{ProfileRule, Settings};
 use conwatch_core::storage::{now_secs, Flow, Storage};
 use conwatch_core::system::{SystemSample, SystemSampler};
 use conwatch_core::traffic::TrafficSampler;
@@ -112,6 +112,7 @@ pub fn start(port: u16) -> Result<String, String> {
     let state: Shared = Arc::new(Mutex::new(State::default()));
     {
         let mut s = state.lock().unwrap();
+        s.fw_error = Some("not read yet".into());
         s.settings = Settings::load(&settings_path());
         s.spike_bps.store(s.settings.spike_mb_s as u64 * 1024 * 1024, Ordering::Relaxed);
         s.new_app_alerts.store(s.settings.alert_new_apps, Ordering::Relaxed);
@@ -180,8 +181,133 @@ pub fn run(port: u16, open: bool) {
     }
 }
 
+/// One rule change needed to make the firewall match a profile.
+struct Change {
+    exe: String,
+    dir: Dir,
+    block: bool,
+}
+
+/// Per-direction difference between a profile and the current ConWatch rules.
+/// Protected system files are never newly blocked by a profile.
+fn plan_profile(want: &[ProfileRule], cur: &[Blocked]) -> Vec<Change> {
+    let mut exes: Vec<String> = Vec::new();
+    for e in want.iter().map(|r| &r.exe).chain(cur.iter().map(|b| &b.exe)) {
+        if !exes.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+            exes.push(e.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for exe in exes {
+        let w = want.iter().find(|r| r.exe.eq_ignore_ascii_case(&exe));
+        let c = cur.iter().find(|b| b.exe.eq_ignore_ascii_case(&exe));
+        for (dir, want_on, have_on) in [
+            (Dir::Out, w.map(|r| r.outbound).unwrap_or(false), c.map(|b| b.outbound).unwrap_or(false)),
+            (Dir::In, w.map(|r| r.inbound).unwrap_or(false), c.map(|b| b.inbound).unwrap_or(false)),
+        ] {
+            if want_on != have_on && !(want_on && is_protected(&exe)) {
+                out.push(Change { exe: exe.clone(), dir, block: want_on });
+            }
+        }
+    }
+    out
+}
+
+fn plan_id(changes: &[Change]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in changes {
+        (c.exe.to_lowercase(), c.dir.tag(), c.block).hash(&mut h);
+    }
+    format!("{:016x}-{}", h.finish(), changes.len())
+}
+
+/// Apply the changes, verify by reading the rules back, and undo everything on any failure.
+/// Err = (errors, whether the rollback succeeded).
+fn apply_changes(changes: &[Change], before: &[Blocked]) -> Result<(), (Vec<String>, bool)> {
+    let run = |c: &Change| if c.block { firewall::block_dir(&c.exe, c.dir) } else { firewall::unblock_dir(&c.exe, c.dir) };
+    let mut errors: Vec<String> = Vec::new();
+    for c in changes {
+        if let Err(e) = run(c) {
+            errors.push(format!("{} ({}): {e}", c.exe, c.dir.tag()));
+            break;
+        }
+    }
+    if errors.is_empty() {
+        match firewall::try_blocked() {
+            Err(e) => errors.push(format!("could not verify the result: {e}")),
+            Ok(now) => {
+                for c in changes {
+                    let on = now.iter().any(|b| b.exe.eq_ignore_ascii_case(&c.exe) && if c.dir == Dir::In { b.inbound } else { b.outbound });
+                    if on != c.block {
+                        errors.push(format!("{} ({}) was not {}", c.exe, c.dir.tag(), if c.block { "blocked" } else { "allowed" }));
+                    }
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    // Roll back: restore the rules we saw before touching anything.
+    let want: Vec<ProfileRule> = before.iter().map(|b| ProfileRule { exe: b.exe.clone(), inbound: b.inbound, outbound: b.outbound }).collect();
+    let rolled_back = match firewall::try_blocked() {
+        Ok(now) => plan_profile_raw(&want, &now).iter().all(|c| run(c).is_ok()),
+        Err(_) => false,
+    };
+    Err((errors, rolled_back))
+}
+
+/// Like `plan_profile` but also re-blocks protected files (used only to restore a previous state).
+fn plan_profile_raw(want: &[ProfileRule], cur: &[Blocked]) -> Vec<Change> {
+    let mut out = plan_profile(want, cur);
+    for r in want {
+        for (dir, on) in [(Dir::Out, r.outbound), (Dir::In, r.inbound)] {
+            let have = cur.iter().any(|b| b.exe.eq_ignore_ascii_case(&r.exe) && if dir == Dir::In { b.inbound } else { b.outbound });
+            if on && !have && is_protected(&r.exe) {
+                out.push(Change { exe: r.exe.clone(), dir, block: true });
+            }
+        }
+    }
+    out
+}
+
+/// Store (Some) or remove (None) a profile; the settings file is written before memory changes.
+fn update_profile(state: &Shared, name: &str, rules: Option<Vec<ProfileRule>>) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut s = state.lock().unwrap();
+    let mut new = s.settings.clone();
+    match rules {
+        Some(r) => {
+            new.profiles.insert(name.to_string(), r);
+        }
+        None => {
+            if new.profiles.remove(name).is_none() {
+                return json_resp(json!({"error": format!("no such profile: {name}")}), 404);
+            }
+        }
+    }
+    let new = new.sanitized();
+    match new.save(&settings_path()) {
+        Ok(()) => {
+            s.settings = new;
+            json_resp(json!({"ok": true}), 200)
+        }
+        Err(e) => json_resp(json!({"error": e}), 500),
+    }
+}
+
 fn process_stem(exe: &str) -> String {
     std::path::Path::new(exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| exe.to_string())
+}
+
+/// (app, exe, remote ip, port, udp, rx, tx, lan)
+type Row = (String, String, String, u16, bool, u64, u64, bool);
+
+/// Work handed to the database writer thread.
+struct Batch {
+    flows: Vec<(i64, Row)>,
+    events: Vec<(i64, Event)>,
+    prune_days: Option<i64>,
 }
 
 fn collector(state: Shared, store: Store) {
@@ -206,6 +332,28 @@ fn collector(state: Shared, store: Store) {
     };
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut exes: HashMap<u32, String> = HashMap::new();
+    let mut saved_exes: HashSet<String> = HashSet::new();
+    let mut pending_flows: Vec<(i64, Row)> = Vec::new();
+    let writer = {
+        let (tx, rx) = std::sync::mpsc::channel::<Batch>();
+        let store = store.clone();
+        thread::spawn(move || {
+            for b in rx {
+                let st = store.lock().unwrap();
+                let flows: Vec<Flow> = b
+                    .flows
+                    .iter()
+                    .map(|(m, (a, x, ip, p, u, rx, tx, lan))| Flow { minute: *m, app: a, exe: x, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
+                    .collect();
+                let _ = st.add_flows(&flows);
+                let _ = st.record_all_at(&b.events);
+                if let Some(days) = b.prune_days {
+                    let _ = st.prune(days);
+                }
+            }
+        });
+        tx
+    };
     let mut mon = ConnectionMonitor::new();
     // Everything already talking to the network at startup counts as known.
     if let Ok(snap) = mon.snapshot() {
@@ -219,22 +367,27 @@ fn collector(state: Shared, store: Store) {
     let mut sysmon = SystemSampler::new();
     let mut lan_primed = store.lock().unwrap().devices().map(|d| !d.is_empty()).unwrap_or(false);
     let mut tick = 0u64;
-    let mut last_iter = std::time::Instant::now();
-    let mut budget_state: (i64, u8) = (0, 0);
+    let mut last_drain = std::time::Instant::now();
+    // Budget alert level already raised in this cycle; persisted so a restart does not repeat it.
+    let mut budget_state: (i64, u8) = store
+        .lock()
+        .unwrap()
+        .kv_get("budget_state")
+        .and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+        .unwrap_or((0, 0));
     loop {
         thread::sleep(Duration::from_secs(1));
-        // Real elapsed time (monotonic) so rates are bytes per second even when an iteration runs long.
-        let dt = last_iter.elapsed().as_secs_f64().max(0.2);
-        last_iter = std::time::Instant::now();
         let mut events = mon.poll().unwrap_or_default();
         // "New application" means never seen before, across restarts.
-        {
+        if events.iter().any(|e| matches!(e, Event::AppFirstSeen { .. })) {
             let st = store.lock().unwrap();
             events.retain(|e| match e {
                 Event::AppFirstSeen { process, exe, .. } => {
                     if let Some(x) = exe {
                         // Remember the path right away: the process may be gone before the periodic save.
-                        let _ = st.set_exes(&[(process.clone(), x.clone())]);
+                        if saved_exes.insert(x.to_lowercase()) {
+                            let _ = st.set_exes(&[(process.clone(), x.clone())]);
+                        }
                     }
                     st.mark_known(exe.as_deref().unwrap_or(process))
                 }
@@ -283,7 +436,7 @@ fn collector(state: Shared, store: Store) {
                         Ok(()) => (AlertLevel::Warning, format!("Automatically blocked new application: {process}")),
                         Err(e) => (AlertLevel::Critical, format!("Could not block {process}: {e}")),
                     };
-                    extra.push(Event::Alert(Alert { level, source: "auto-block".into(), message: msg }));
+                    extra.push(Event::Alert(Alert { level, source: "auto-block".into(), message: msg, exe: None }));
                 }
             }
             all.extend(extra);
@@ -307,9 +460,13 @@ fn collector(state: Shared, store: Store) {
                     } else {
                         (AlertLevel::Warning, format!("80% of the data budget used: {:.1} GB of {} GB this cycle", used as f64 / 1e9, limit_gb))
                     };
-                    all.push(Event::Alert(Alert { level: lvl, source: "data-budget".into(), message: msg }));
+                    all.push(Event::Alert(Alert { level: lvl, source: "data-budget".into(), message: msg, exe: None }));
                 }
-                budget_state = (start, level.max(prev));
+                let next = (start, level.max(prev));
+                if next != budget_state {
+                    store.lock().unwrap().kv_set("budget_state", &format!("{}:{}", next.0, next.1));
+                }
+                budget_state = next;
             }
         }
 
@@ -328,6 +485,7 @@ fn collector(state: Shared, store: Store) {
                             level: AlertLevel::Info,
                             source: "app-update".into(),
                             message: format!("Application file changed since last seen: {} ({exe})", process_stem(&exe)),
+                            exe: Some(exe.clone()),
                         }));
                     }
                     None => st.set_exe_stamp(&exe, size, mtime),
@@ -364,10 +522,11 @@ fn collector(state: Shared, store: Store) {
                 names.clear();
                 exes.clear();
             }
+            // Elapsed time between two drains of the ETW counters (monotonic) -> bytes per second.
+            let dt = last_drain.elapsed().as_secs_f64().max(0.2);
+            last_drain = std::time::Instant::now();
             let drained = counters.take();
             let minute = now_secs() / 60 * 60;
-            /// (app, exe, remote ip, port, udp, rx, tx, lan)
-            type Row = (String, String, String, u16, bool, u64, u64, bool);
             let mut rows: Vec<Row> = Vec::new();
             for (k, (rx, tx)) in drained {
                 if k.remote.is_loopback() || k.remote.is_unspecified() {
@@ -391,22 +550,17 @@ fn collector(state: Shared, store: Store) {
                 let exe_path = exes.get(&k.pid).cloned().unwrap_or_default();
                 rows.push((app, exe_path, k.remote.to_string(), k.port, k.udp, rx, tx, !is_public(&k.remote)));
             }
-            let flows: Vec<Flow> = rows
-                .iter()
-                .map(|(a, x, ip, p, u, rx, tx, lan)| Flow { minute, app: a, exe: x, ip, port: *p, udp: *u, rx: *rx, tx: *tx, lan: *lan })
-                .collect();
-            let _ = store.lock().unwrap().add_flows(&flows);
+            pending_flows.extend(rows.into_iter().map(|r| (minute, r)));
             for v in rates.values_mut() {
                 *v = ((v.0 as f64 / dt) as u64, (v.1 as f64 / dt) as u64);
             }
         }
-        {
-            let st = store.lock().unwrap();
-            let _ = st.record_all(&all);
-            if tick.is_multiple_of(3600) {
-                let days = state.lock().unwrap().settings.retention_days as i64;
-                let _ = st.prune(days);
-            }
+        // Database writes go to a writer thread (original timestamps kept), so the sampler never waits
+        // for a report that happens to hold the database.
+        let stamp = now_secs();
+        let prune_days = if tick.is_multiple_of(3600) { Some(state.lock().unwrap().settings.retention_days as i64) } else { None };
+        if !pending_flows.is_empty() || !all.is_empty() || prune_days.is_some() {
+            let _ = writer.send(Batch { flows: std::mem::take(&mut pending_flows), events: all.into_iter().map(|e| (stamp, e)).collect(), prune_days });
         }
 
         let sample = sysmon.sample(now_secs());
@@ -444,7 +598,10 @@ fn collector(state: Shared, store: Store) {
         }
         s.conns = c;
         drop(s);
-        let _ = store.lock().unwrap().set_exes(&pairs);
+        let pairs: Vec<(String, String)> = pairs.into_iter().filter(|p| saved_exes.insert(p.1.to_lowercase())).collect();
+        if !pairs.is_empty() {
+            let _ = store.lock().unwrap().set_exes(&pairs);
+        }
         tick += 1;
     }
 }
@@ -524,7 +681,7 @@ fn url_decode(s: &str) -> String {
 
 fn read_body(req: &mut Request) -> Value {
     let mut body = String::new();
-    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 16384), &mut body);
+    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 262_144), &mut body);
     serde_json::from_str(&body).unwrap_or(Value::Null)
 }
 
@@ -776,7 +933,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             }
             let mut list: Vec<Value> = apps.into_values().collect();
             list.sort_by_key(|a| (!a["active"].as_bool().unwrap_or(false), a["name"].as_str().unwrap_or("").to_lowercase()));
-            json_resp(json!({"apps": list, "auto_block": s.settings.auto_block_new_apps, "can_block": cfg!(windows) && s.fw_error.is_none(), "fw_error": s.fw_error}), 200)
+            json_resp(json!({"apps": list, "auto_block": s.settings.auto_block_new_apps, "can_block": cfg!(windows) && s.fw_error.is_none() && firewall::can_modify(), "needs_admin": cfg!(windows) && !firewall::can_modify(), "fw_error": s.fw_error}), 200)
         }
         (Method::Post, "/api/firewall") => {
             let b = read_body(&mut req);
@@ -799,6 +956,9 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                         }
                     }
                     let fresh = firewall::try_blocked();
+                    if let Err(e) = &fresh {
+                        errors.push(format!("could not confirm the result: {e}"));
+                    }
                     if let Ok(nb) = &fresh {
                         for d in &dirs_done {
                             let on = nb.iter().any(|b| b.exe.eq_ignore_ascii_case(&exe) && if *d == Dir::In { b.inbound } else { b.outbound });
@@ -840,8 +1000,9 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             } else {
                 let (bd, tot, alerts) = {
                     let st = store.lock().unwrap();
+                    let aligned = st.usage_between(from / 60 * 60, (to / 60 + 1) * 60 - 1).unwrap_or((0, 0));
                     let (r, t) = st.usage_between(from, to).unwrap_or((0, 0));
-                    (st.breakdown_between(from / 60 * 60, to, 8, 500).unwrap_or_default(), (r, t), st.alerts_between(from, to, 30).unwrap_or_default())
+                    (st.breakdown_between(from / 60 * 60, to, 8, 500).unwrap_or_default(), (r, t, aligned), st.alerts_between(from, to, 30).unwrap_or_default())
                 };
                 let s = state.lock().unwrap();
                 let hosts: Vec<Value> = bd
@@ -858,6 +1019,8 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json_resp(
                     json!({
                         "from": from, "to": to, "total": {"rx": tot.0, "tx": tot.1},
+                        // Applications and hosts come from per-minute flow rows: they cover whole minutes.
+                        "flows_from": from / 60 * 60, "flows_to": (to / 60 + 1) * 60, "flows_total": {"rx": tot.2 .0, "tx": tot.2 .1},
                         "apps": bd.apps.iter().map(|(a, e, r, t)| json!({"name": a, "exe": e, "rx": r, "tx": t})).collect::<Vec<_>>(),
                         "hosts": hosts,
                         "alerts": alerts.iter().map(|r| json!({"ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message})).collect::<Vec<_>>(),
@@ -890,7 +1053,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json!({
                     "storage": st, "etw": s.procnet_error.is_none(), "etw_error": s.procnet_error,
                     "geo_updated": geo_date, "modules": s.modules.len(), "resolver_on": s.settings.reverse_dns,
-                    "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
+                    "modules_dropped": conwatch_core::external::dropped_events(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
                 }),
                 200,
             )
@@ -936,52 +1099,45 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json_resp(json!({"error": "profile name must be 1-40 characters"}), 400)
             } else {
                 match action {
-                    "save" | "delete" => {
-                        let mut new = state.lock().unwrap().settings.clone();
-                        if action == "save" {
-                            let exes: Vec<String> = firewall::blocked().into_iter().filter(|b| b.inbound && b.outbound).map(|b| b.exe).collect();
-                            new.profiles.insert(name.clone(), exes);
-                        } else {
-                            new.profiles.remove(&name);
+                    "save" => match firewall::try_blocked() {
+                        // Never overwrite a profile with a guess: if the rules cannot be read, change nothing.
+                        Err(e) => json_resp(json!({"error": format!("cannot read firewall rules: {e}")}), 500),
+                        Ok(cur) => {
+                            let rules: Vec<ProfileRule> = cur.into_iter().map(|b| ProfileRule { exe: b.exe, inbound: b.inbound, outbound: b.outbound }).collect();
+                            update_profile(state, &name, Some(rules))
                         }
-                        let new = new.sanitized();
-                        match new.save(&settings_path()) {
-                            Ok(()) => {
-                                state.lock().unwrap().settings = new;
-                                json_resp(json!({"ok": true}), 200)
-                            }
-                            Err(e) => json_resp(json!({"error": e}), 500),
-                        }
-                    }
+                    },
+                    "delete" => update_profile(state, &name, None),
                     "preview" | "apply" => {
-                        let want: Vec<String> = state.lock().unwrap().settings.profiles.get(&name).cloned().unwrap_or_default();
-                        let cur: Vec<String> = match firewall::try_blocked() {
-                            Ok(c) => c.into_iter().filter(|b| b.inbound && b.outbound).map(|b| b.exe).collect(),
+                        let want = state.lock().unwrap().settings.profiles.get(&name).cloned();
+                        let Some(want) = want else {
+                            let _ = req.respond(json_resp(json!({"error": format!("no such profile: {name}")}), 404));
+                            return;
+                        };
+                        let cur = match firewall::try_blocked() {
+                            Ok(c) => c,
                             Err(e) => {
-                                let _ = req.respond(json_resp(json!({"error": e}), 500));
+                                let _ = req.respond(json_resp(json!({"error": format!("cannot read firewall rules: {e}")}), 500));
                                 return;
                             }
                         };
-                        let has = |l: &[String], e: &str| l.iter().any(|x| x.eq_ignore_ascii_case(e));
-                        let to_block: Vec<String> = want.iter().filter(|e| !has(&cur, e) && !is_protected(e)).cloned().collect();
-                        let to_unblock: Vec<String> = cur.iter().filter(|e| !has(&want, e)).cloned().collect();
-                        let mut errors: Vec<String> = Vec::new();
-                        if action == "apply" {
-                            for e in &to_block {
-                                if let Err(err) = firewall::block(e) {
-                                    errors.push(format!("{e}: {err}"));
-                                }
-                            }
-                            for e in &to_unblock {
-                                if let Err(err) = firewall::unblock(e) {
-                                    errors.push(format!("{e}: {err}"));
-                                }
-                            }
+                        let changes = plan_profile(&want, &cur);
+                        let plan_id = plan_id(&changes);
+                        let view: Vec<Value> = changes.iter().map(|c| json!({"exe": c.exe, "dir": c.dir.tag(), "action": if c.block { "block" } else { "allow" }})).collect();
+                        if action == "preview" {
+                            json_resp(json!({"ok": true, "changes": view, "plan_id": plan_id}), 200)
+                        } else if b["plan_id"].as_str() != Some(plan_id.as_str()) {
+                            json_resp(json!({"error": "the firewall changed since the preview; preview again", "changes": view, "plan_id": plan_id}), 409)
+                        } else {
+                            let result = apply_changes(&changes, &cur);
                             if let Ok(nb) = firewall::try_blocked() {
                                 state.lock().unwrap().blocked = nb;
                             }
+                            match result {
+                                Ok(()) => json_resp(json!({"ok": true, "applied": changes.len()}), 200),
+                                Err((errs, rolled_back)) => json_resp(json!({"ok": false, "errors": errs, "rolled_back": rolled_back}), 500),
+                            }
                         }
-                        json_resp(json!({"ok": errors.is_empty(), "block": to_block, "unblock": to_unblock, "errors": errors, "applied": action == "apply"}), if errors.is_empty() { 200 } else { 500 })
                     }
                     _ => json_resp(json!({"error": "unknown action"}), 400),
                 }
@@ -991,32 +1147,24 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             let important = q.get("filter").map(|f| f != "all").unwrap_or(true);
             let since = if range >= 31 * 86400 { 0 } else { now_secs() - range };
             let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
-            let rows = store.lock().unwrap().recent_alerts(500, important, since, &needle).unwrap_or_default();
-            // "<app> initiated its first network connection ..." -> executable, so the UI can offer "Block".
-            let exe_for: HashMap<i64, String> = {
-                let st = store.lock().unwrap();
-                rows.iter()
-                    .filter(|r| r.alert.source == "new-app-alert")
-                    .filter_map(|r| {
-                        let name = r.alert.message.split(" initiated its first network connection").next()?;
-                        st.exe_of(name).map(|e| (r.id, e))
-                    })
-                    .collect()
-            };
+            let offset = q.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1_000_000);
+            let (rows, has_more) = store.lock().unwrap().alerts_page(200, offset, important, since, &needle).unwrap_or_default();
             let s = state.lock().unwrap();
             let items: Vec<Value> = rows
                 .into_iter()
                 .map(|r| {
                     // "... first network connection to <ip>" -> attach a host name when known.
                     let host = r.alert.message.rsplit_once(" to ").and_then(|(_, ip)| ip.parse::<IpAddr>().ok()).and_then(|ip| s.lookup_host(ip));
-                    json!({"id": r.id, "ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message, "read": r.read, "host": host, "exe": exe_for.get(&r.id)})
+                    json!({"id": r.id, "ts": r.ts, "level": r.alert.level, "source": r.alert.source, "message": r.alert.message, "read": r.read, "host": host, "exe": r.alert.exe, "protected": r.alert.exe.as_deref().map(is_protected).unwrap_or(false)})
                 })
                 .collect();
-            json_resp(json!({"alerts": items, "now": now_secs()}), 200)
+            json_resp(json!({"alerts": items, "now": now_secs(), "has_more": has_more, "offset": offset}), 200)
         }
         (Method::Post, "/api/alerts/read") => {
-            let _ = store.lock().unwrap().mark_alerts_read();
-            json_resp(json!({"ok": true}), 200)
+            match store.lock().unwrap().mark_alerts_read() {
+                Ok(()) => json_resp(json!({"ok": true}), 200),
+                Err(e) => json_resp(json!({"error": e}), 500),
+            }
         }
         (Method::Get, "/api/network") => {
             let (devs, dev_names) = {
@@ -1063,9 +1211,15 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
         }
         (Method::Post, "/api/settings") => {
             let body = read_body(&mut req);
+            if body.is_null() {
+                let _ = req.respond(json_resp(json!({"error": "invalid or oversized request body (limit 256 KiB)"}), 400));
+                return;
+            }
             match serde_json::from_value::<Settings>(body) {
                 Err(e) => json_resp(json!({"error": e.to_string()}), 400),
-                Ok(new) => {
+                Ok(mut new) => {
+                    // Profiles are edited only through /api/profiles (so concurrent saves cannot clobber each other).
+                    new.profiles = state.lock().unwrap().settings.profiles.clone();
                     let new = new.sanitized();
                     // Persist first; only a successful save changes the running settings.
                     match new.save(&settings_path()) {
@@ -1121,5 +1275,44 @@ fn elevate() -> Value {
             json!({"ok": true})
         }
         _ => json!({"error": "elevation was cancelled or failed"}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(exe: &str, inbound: bool, outbound: bool) -> ProfileRule {
+        ProfileRule { exe: exe.into(), inbound, outbound }
+    }
+    fn blk(exe: &str, inbound: bool, outbound: bool) -> Blocked {
+        Blocked { exe: exe.into(), inbound, outbound }
+    }
+
+    #[test]
+    fn profile_plan_is_per_direction() {
+        // Profile: only inbound blocked. Now: only outbound blocked -> allow out, block in.
+        let plan = plan_profile(&[rule("C:\\x\\a.exe", true, false)], &[blk("c:\\X\\A.exe", false, true)]);
+        let got: Vec<(Dir, bool)> = plan.iter().map(|c| (c.dir, c.block)).collect();
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&(Dir::Out, false)) && got.contains(&(Dir::In, true)));
+        // Same state -> nothing to do; the plan id is stable.
+        assert!(plan_profile(&[rule("C:\\x\\a.exe", true, true)], &[blk("C:\\x\\a.exe", true, true)]).is_empty());
+        assert_eq!(plan_id(&plan), plan_id(&plan_profile(&[rule("C:\\x\\a.exe", true, false)], &[blk("C:\\x\\a.exe", false, true)])));
+    }
+
+    #[test]
+    fn profile_never_newly_blocks_system_files() {
+        let sys = format!("{}\\System32\\svchost.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()));
+        assert!(plan_profile(&[rule(&sys, true, true)], &[]).is_empty());
+    }
+
+    #[test]
+    fn ui_has_no_bom_or_mojibake() {
+        assert!(!INDEX.starts_with('\u{feff}'));
+        for bad in ["â€", "â–", "Ă", "Ĺ", "\u{fffd}"] {
+            assert!(!INDEX.contains(bad), "mojibake sequence {bad:?} in index.html");
+        }
+        assert!(INDEX.contains('▼') && INDEX.contains('▲'));
     }
 }

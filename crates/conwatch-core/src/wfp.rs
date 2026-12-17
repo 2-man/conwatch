@@ -5,6 +5,8 @@
 //! Note: this is equivalent in effect to a firewall rule; it cannot *hold* a first connection
 //! to ask the user (that needs a signed kernel callout driver, which is out of scope).
 //! Enabled with the `wfp` cargo feature.
+// The FWPM structs are plain C structs that are filled field by field.
+#![allow(clippy::field_reassign_with_default)]
 
 use std::ffi::c_void;
 use windows::core::{GUID, PCWSTR, PWSTR};

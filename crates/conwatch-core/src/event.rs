@@ -34,6 +34,9 @@ pub struct Alert {
     pub level: AlertLevel,
     pub source: String,
     pub message: String,
+    /// Executable the alert is about (full path, captured when the event happened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 /// Events flowing through the engine. This is also the wire format sent
