@@ -108,13 +108,20 @@ fn is_protected(exe: &str) -> bool {
 
 /// Settings as the dashboard needs them: profiles reduced to their size (the full lists are large and are
 /// only ever read through the profile endpoints), module approvals left out.
-fn settings_for_ui(s: &Settings) -> Value {
-    let mut v = serde_json::to_value(s).unwrap_or(Value::Null);
+///
+/// The bulky parts are moved out while the rest is serialized and put back afterwards, so the cost does not grow
+/// with the number of rules (the caller holds the state lock, nobody else sees the gap).
+fn settings_for_ui(s: &mut Settings) -> Value {
+    let profiles = std::mem::take(&mut s.profiles);
+    let trusted = std::mem::take(&mut s.trusted_modules);
+    let mut v = serde_json::to_value(&*s).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
-        let counts: serde_json::Map<String, Value> = s.profiles.iter().map(|(n, r)| (n.clone(), json!({"count": r.len()}))).collect();
+        let counts: serde_json::Map<String, Value> = profiles.iter().map(|(n, r)| (n.clone(), json!({"count": r.len()}))).collect();
         o.insert("profiles".into(), Value::Object(counts));
         o.remove("trusted_modules");
     }
+    s.profiles = profiles;
+    s.trusted_modules = trusted;
     v
 }
 
@@ -416,17 +423,42 @@ static DB_LOST_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static BUDGET_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True while this process runs its own collector (a plain `attach` to another server has none).
+static COLLECTOR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Outcome of the final flush: 0 = not finished, 1 = saved, 2 = the database refused it, 3 = timed out.
+static SHUTDOWN_RESULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DB_LOST_IFACE_BUCKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushResult {
+    /// Everything held in memory is in the database.
+    Saved,
+    /// The database refused the final write; the data is lost.
+    Failed,
+    /// No answer in time; the write may or may not have happened.
+    TimedOut,
+    /// This process has no collector, so nothing was waiting in memory.
+    NoCollector,
+}
 
 /// Ask the collector to write everything it still holds in memory and wait (at most 5 s) for the database
 /// to have it. Call before the process exits (e.g. from the tray's Quit).
-pub fn shutdown_flush() {
+pub fn shutdown_flush() -> FlushResult {
+    if !COLLECTOR_ACTIVE.load(Ordering::SeqCst) {
+        return FlushResult::NoCollector;
+    }
     SHUTDOWN.store(true, Ordering::SeqCst);
-    for _ in 0..50 {
+    for _ in 0..60 {
         if SHUTDOWN_DONE.load(Ordering::SeqCst) {
-            return;
+            return match SHUTDOWN_RESULT.load(Ordering::SeqCst) {
+                1 => FlushResult::Saved,
+                2 => FlushResult::Failed,
+                _ => FlushResult::TimedOut,
+            };
         }
         thread::sleep(Duration::from_millis(100));
     }
+    FlushResult::TimedOut
 }
 
 struct Batch {
@@ -437,7 +469,7 @@ struct Batch {
     kv: Vec<(String, String)>,
     prune_days: Option<i64>,
     /// Signalled once this batch has been processed (used by the shutdown flush).
-    done: Option<std::sync::mpsc::Sender<()>>,
+    done: Option<std::sync::mpsc::Sender<bool>>,
 }
 
 fn collector(state: Shared, store: Store) {
@@ -452,6 +484,7 @@ fn collector(state: Shared, store: Store) {
         s.module_errors = errors;
         s.module_infos = infos;
     }
+    COLLECTOR_ACTIVE.store(true, Ordering::SeqCst);
     let counters = ProcCounters::default();
     let session = match procnet::start(counters.clone()) {
         Ok(s) => Some(s),
@@ -483,16 +516,23 @@ fn collector(state: Shared, store: Store) {
                     .collect();
                 // A failed transaction is retried (the data is still in memory); only after three failures is
                 // the batch given up, and then it is counted as lost.
+                let mut saved = false;
                 for attempt in 1..=3 {
                     let res = store.lock().unwrap().write_batch(&flows, &b.events, &b.ifaces, &b.kv);
                     match res {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            saved = true;
+                            break;
+                        }
                         Err(e) => {
                             note_write_error(&e);
                             if attempt == 3 {
                                 DB_LOST_BATCHES.fetch_add(1, Ordering::Relaxed);
                                 let samples = b.events.iter().filter(|(_, e)| matches!(e, Event::TrafficSample { .. })).count();
                                 DB_LOST_SAMPLES.fetch_add(samples as u64, Ordering::Relaxed);
+                                // Per-interface detail is a separate loss: the global samples may be fine while these are gone.
+                                let buckets: usize = b.ifaces.iter().map(|(_, v)| v.len()).sum();
+                                DB_LOST_IFACE_BUCKETS.fetch_add(buckets as u64, Ordering::Relaxed);
                                 if !b.kv.is_empty() {
                                     // The alert level was not saved: reload it from the database.
                                     BUDGET_RESET.store(true, Ordering::Relaxed);
@@ -509,7 +549,7 @@ fn collector(state: Shared, store: Store) {
                     }
                 }
                 if let Some(d) = b.done {
-                    let _ = d.send(());
+                    let _ = d.send(saved);
                 }
             }
         });
@@ -540,6 +580,13 @@ fn collector(state: Shared, store: Store) {
             .unwrap_or_default()
     };
     let mut budget_levels = load_levels(&store);
+    // Databases written before per-set levels hold a single "cycle_start:level"; adopt it once so the update
+    // does not repeat a warning that was already raised in the running cycle.
+    let legacy_level: Option<(i64, u8)> = if budget_levels.is_empty() {
+        store.lock().unwrap().kv_get("budget_state").and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+    } else {
+        None
+    };
     let mut budget_kv: Vec<(String, String)> = Vec::new();
     loop {
         thread::sleep(Duration::from_secs(1));
@@ -686,6 +733,11 @@ fn collector(state: Shared, store: Store) {
                 let limit = limit_gb as u64 * 1_000_000_000;
                 let level: u8 = if used >= limit { 2 } else if used * 10 >= limit * 8 { 1 } else { 0 };
                 let key = format!("{start}|{limit_gb}|{iface}");
+                if let Some((ls, ll)) = legacy_level {
+                    if ls == start && !budget_levels.keys().any(|k| k.starts_with(&format!("{start}|"))) {
+                        budget_levels.insert(key.clone(), ll);
+                    }
+                }
                 let prev = budget_levels.get(&key).copied().unwrap_or(0);
                 if level > prev {
                     let (lvl, msg) = if level == 2 {
@@ -781,8 +833,15 @@ fn collector(state: Shared, store: Store) {
             };
             if final_flush {
                 // Blocking send: at shutdown we wait for the queue instead of dropping.
-                let _ = writer.send(batch);
-                let _ = done_rx.recv_timeout(Duration::from_secs(4));
+                let outcome = match writer.send(batch) {
+                    Err(_) => 2,
+                    Ok(()) => match done_rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(true) => 1,
+                        Ok(false) => 2,
+                        Err(_) => 3,
+                    },
+                };
+                SHUTDOWN_RESULT.store(outcome, Ordering::SeqCst);
             } else if let Err(e) = writer.try_send(batch) {
                 // Queue full (disk stalled) or writer gone: the tick is lost, and we say so.
                 DB_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -793,6 +852,10 @@ fn collector(state: Shared, store: Store) {
             }
         }
         if final_flush {
+            if SHUTDOWN_RESULT.load(Ordering::SeqCst) == 0 {
+                SHUTDOWN_RESULT.store(1, Ordering::SeqCst); // nothing was pending
+            }
+            COLLECTOR_ACTIVE.store(false, Ordering::SeqCst);
             SHUTDOWN_DONE.store(true, Ordering::SeqCst);
             return;
         }
@@ -1033,11 +1096,12 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
         }
         (Method::Get, "/api/meta") => {
             let unread = store.lock().unwrap().unread_alerts();
-            let s = state.lock().unwrap();
+            let mut s = state.lock().unwrap();
+            let settings_ui = settings_for_ui(&mut s.settings);
             json_resp(
                 json!({
                     "version": env!("CARGO_PKG_VERSION"),
-                    "settings": settings_for_ui(&s.settings),
+                    "settings": settings_ui,
                     "procnet_error": s.procnet_error,
                     "geo": s.geo.is_some(),
                     "modules": s.modules,
@@ -1370,7 +1434,7 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 json!({
                     "storage": st, "etw": s.procnet_error.is_none(), "etw_error": s.procnet_error,
                     "geo_updated": geo_date, "modules": s.modules.len(), "resolver_on": s.settings.reverse_dns,
-                    "modules_dropped": conwatch_core::external::dropped_events(), "db_dropped": DB_DROPPED.load(Ordering::Relaxed), "db_lost_batches": DB_LOST_BATCHES.load(Ordering::Relaxed), "db_lost_samples": DB_LOST_SAMPLES.load(Ordering::Relaxed), "db_errors": DB_ERRORS.load(Ordering::Relaxed), "db_last_error": DB_LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
+                    "modules_dropped": conwatch_core::external::dropped_events(), "db_dropped": DB_DROPPED.load(Ordering::Relaxed), "db_lost_batches": DB_LOST_BATCHES.load(Ordering::Relaxed), "db_lost_samples": DB_LOST_SAMPLES.load(Ordering::Relaxed), "db_lost_iface_buckets": DB_LOST_IFACE_BUCKETS.load(Ordering::Relaxed), "db_errors": DB_ERRORS.load(Ordering::Relaxed), "db_last_error": DB_LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default(), "sys_samples": s.sys_hist.len(), "connections": s.conns.len(),
                 }),
                 200,
             )
@@ -1549,7 +1613,12 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
                 return;
             };
             let mut s = state.lock().unwrap();
+            // Profiles and module approvals are not part of a patch: keep them out of the JSON round trip.
+            let profiles = std::mem::take(&mut s.settings.profiles);
+            let trusted = std::mem::take(&mut s.settings.trusted_modules);
             let mut merged = serde_json::to_value(&s.settings).unwrap_or(Value::Null);
+            s.settings.profiles = profiles;
+            s.settings.trusted_modules = trusted;
             if let Some(o) = merged.as_object_mut() {
                 for (k, v) in patch {
                     // Profiles and module approvals have their own endpoints.
@@ -1560,7 +1629,9 @@ fn handle(mut req: Request, state: &Shared, store: &Store) {
             }
             match serde_json::from_value::<Settings>(merged) {
                 Err(e) => json_resp(json!({"error": e.to_string()}), 400),
-                Ok(new) => {
+                Ok(mut new) => {
+                    new.profiles = s.settings.profiles.clone();
+                    new.trusted_modules = s.settings.trusted_modules.clone();
                     let new = new.sanitized();
                     // Persist first; only a successful save changes the running settings.
                     match new.save(&settings_path()) {
@@ -1609,7 +1680,12 @@ fn elevate() -> Value {
     match conwatch_core::no_window(&mut c).status() {
         Ok(s) if s.success() => {
             thread::spawn(|| {
-                thread::sleep(Duration::from_millis(800));
+                thread::sleep(Duration::from_millis(400));
+                // The elevated copy is already starting: hand over what is still in memory first.
+                let r = shutdown_flush();
+                if r == FlushResult::Failed || r == FlushResult::TimedOut {
+                    eprintln!("final write before the elevated restart: {r:?}");
+                }
                 std::process::exit(0);
             });
             json!({"ok": true})
@@ -1621,6 +1697,25 @@ fn elevate() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_without_a_collector_returns_at_once() {
+        let t = std::time::Instant::now();
+        assert_eq!(shutdown_flush(), FlushResult::NoCollector);
+        assert!(t.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn meta_settings_keep_profiles_and_approvals_intact() {
+        let mut s = Settings::default();
+        s.profiles.insert("work".into(), vec![]);
+        s.trusted_modules.push("x:abc".into());
+        let v = settings_for_ui(&mut s);
+        assert_eq!(v["profiles"]["work"]["count"], 0);
+        assert!(v.get("trusted_modules").is_none());
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.trusted_modules, vec!["x:abc".to_string()]);
+    }
 
     fn rule(exe: &str, inbound: bool, outbound: bool) -> ProfileRule {
         ProfileRule { exe: exe.into(), inbound, outbound }

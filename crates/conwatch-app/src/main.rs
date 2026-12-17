@@ -123,7 +123,10 @@ fn main() {
                 window.set_focus();
             } else if ev.id == quit_id {
                 // Write what is still buffered (last seconds of traffic, interface totals) before exiting.
-                conwatch_cli::serve::shutdown_flush();
+                let r = conwatch_cli::serve::shutdown_flush();
+                if matches!(r, conwatch_cli::serve::FlushResult::Failed | conwatch_cli::serve::FlushResult::TimedOut) {
+                    eprintln!("last data was not confirmed written: {r:?}");
+                }
                 *flow = ControlFlow::Exit;
             }
         }

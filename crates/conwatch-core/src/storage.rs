@@ -284,45 +284,35 @@ impl Storage {
         if flows.is_empty() && events.is_empty() && ifaces.is_empty() && kv.is_empty() {
             return Ok(());
         }
-        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        let mut res: Result<(), String> = Ok(());
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         for f in flows {
-            res = res.and_then(|_| self.add_flow(f));
+            self.add_flow(f)?;
         }
         for (ts, e) in events {
-            res = res.and_then(|_| self.record_at(*ts, e));
+            self.record_at(*ts, e)?;
         }
         for (ts, i) in ifaces {
-            res = res.and_then(|_| self.record_ifaces(*ts, i));
+            self.record_ifaces(*ts, i)?;
         }
-        // Small state (e.g. the budget alert level) is committed together with the alert it belongs to.
+        // Save the alert and its budget level in the same transaction.
         for (k, v) in kv {
-            res = res.and_then(|_| self.db.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", params![k, v]).map(|_| ()).map_err(|e| e.to_string()));
+            tx.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", params![k, v]).map_err(|e| e.to_string())?;
         }
-        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
-        res
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Persist (timestamp, event) pairs in one transaction.
     pub fn record_all_at(&self, evs: &[(i64, Event)]) -> Result<(), String> {
-        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        let mut res = Ok(());
-        for (ts, e) in evs {
-            res = res.and(self.record_at(*ts, e));
-        }
-        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
-        res
+        self.write_batch(&[], evs, &[], &[])
     }
 
     /// Persist many events in one transaction (one disk sync per tick instead of one per event).
     pub fn record_all(&self, evs: &[Event]) -> Result<(), String> {
-        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        let mut res = Ok(());
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         for e in evs {
-            res = res.and(self.record(e));
+            self.record(e)?;
         }
-        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
-        res
+        tx.commit().map_err(|e| e.to_string())
     }
 
     // ---- known applications -------------------------------------------------
@@ -342,11 +332,11 @@ impl Storage {
         if pairs.is_empty() {
             return Ok(());
         }
-        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         for (app, exe) in pairs {
-            let _ = self.db.execute("INSERT OR REPLACE INTO app_exes(exe, app) VALUES(?,?)", params![exe, app.to_lowercase()]);
+            tx.execute("INSERT OR REPLACE INTO app_exes(exe, app) VALUES(?,?)", params![exe, app.to_lowercase()]).map_err(|e| e.to_string())?;
         }
-        self.db.execute_batch("COMMIT").map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Most recently seen executable for a process name.
@@ -383,16 +373,7 @@ impl Storage {
 
     /// Add many flow rows in one transaction.
     pub fn add_flows(&self, rows: &[Flow]) -> Result<(), String> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        self.db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        let mut res = Ok(());
-        for f in rows {
-            res = res.and(self.add_flow(f));
-        }
-        self.db.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
-        res
+        self.write_batch(rows, &[], &[], &[])
     }
 
     /// One scan of `flows` since `since` -> apps (top `app_limit`), hosts (top `host_limit`, WAN),
@@ -718,9 +699,15 @@ impl Storage {
 
     /// Delete history older than `days`: per-second samples after 24 h, minute rollups, flows and alerts after `days`.
     pub fn prune(&self, days: i64) -> Result<(), String> {
-        let cut = now_secs() - days * 86400;
-        // Per-second samples are only needed for the last 24 hours.
-        let raw_cut = cut.max(now_secs() - 86400);
+        self.prune_at(days, now_secs())
+    }
+
+    fn prune_at(&self, days: i64, now: i64) -> Result<(), String> {
+        let cut = now - days * 86400;
+        // The coverage check compares a whole minute against its rollup. A prefix of a
+        // conflicting minute may look covered even though the complete minute is not.
+        // Expiration at the configured retention limit remains independent of coverage.
+        let raw_cut = (now - 86400).div_euclid(60) * 60;
         self.db
             .execute_batch(&format!(
                 "DELETE FROM traffic WHERE ts<{cut};
@@ -804,6 +791,48 @@ mod tests {
         assert_eq!(hosts.len(), 2);
         // By name only (path unknown) both programs count.
         assert_eq!(s.app_history("app.exe", "", 0, 3600).unwrap().0, vec![(0, 450, 0)]);
+    }
+
+    #[test]
+    fn failed_commit_allows_the_next_batch_to_be_written() {
+        let s = Storage::open_memory().unwrap();
+        // Force a failure at COMMIT, after every statement in the batch has succeeded.
+        s.db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER INSERT ON traffic BEGIN INSERT INTO child VALUES(1); END;",
+        )
+        .unwrap();
+        let sample = [(61, Event::TrafficSample { rx_bytes: 123, tx_bytes: 456, interval_ms: 1000 })];
+        let state = [("budget_levels".to_string(), "example".to_string())];
+        assert!(s.write_batch(&[], &sample, &[], &state).is_err());
+        assert!(s.db.is_autocommit(), "failed COMMIT left the connection inside a transaction");
+        assert_eq!(raw_rows(&s), 0);
+        assert!(s.kv_get("budget_levels").is_none());
+        s.db.execute_batch("DROP TRIGGER reject_commit;").unwrap();
+        s.write_batch(&[], &sample, &[], &state).unwrap();
+        assert_eq!(raw_rows(&s), 1);
+        assert_eq!(s.kv_get("budget_levels").as_deref(), Some("example"));
+    }
+
+    #[test]
+    fn prune_checks_whole_minutes_at_the_24h_boundary() {
+        let s = Storage::open_memory().unwrap();
+        let m = 1_700_000_040_i64;
+        for dt in [1, 59] {
+            s.db.execute("INSERT INTO traffic VALUES(?,?,?,?)", params![m + dt, 100, 0, 1000]).unwrap();
+        }
+        // The rollup covers either individual sample, but not the complete minute.
+        s.db.execute("INSERT INTO traffic_min VALUES(?,?,?,?)", params![m, 150, 0, 3000]).unwrap();
+        let now = m + 86400 + 30;
+        s.prune_at(90, now).unwrap();
+        assert_eq!(raw_rows(&s), 2);
+        assert_eq!(s.stats().uncovered_minutes, 1);
+        s.prune_at(90, now + 60).unwrap();
+        assert_eq!(raw_rows(&s), 2);
+        s.prune_at(90, now + 90 * 86400).unwrap();
+        assert_eq!(raw_rows(&s), 0);
     }
 
     #[test]
